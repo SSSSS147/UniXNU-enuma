@@ -231,12 +231,10 @@ IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_
         if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
         if (n > 0u) {
             IOReturn prc = args->structureOutputDescriptor->prepare(kIODirectionIn);
-            if (prc == kIOReturnSuccess) {
-                args->structureOutputDescriptor->writeBytes(0, data, n);
-                args->structureOutputDescriptor->complete(kIODirectionIn);
-            } else {
-                args->structureOutputDescriptor->writeBytes(0, data, n);
-            }
+            if (prc != kIOReturnSuccess) return prc;
+            IOByteCount written = args->structureOutputDescriptor->writeBytes(0, data, n);
+            args->structureOutputDescriptor->complete(kIODirectionIn);
+            if (written != n) return kIOReturnVMError;
         }
         args->structureOutputDescriptorSize = (uint32_t)n;
         return kIOReturnSuccess;
@@ -398,11 +396,15 @@ public:
                 if (!inBuf) return kIOReturnNoMemory;
                 freeIn = true;
                 IOReturn prc = args->structureInputDescriptor->prepare(kIODirectionOut);
-                if (prc == kIOReturnSuccess) {
-                    args->structureInputDescriptor->readBytes(0, inBuf, inLen);
-                    args->structureInputDescriptor->complete(kIODirectionOut);
-                } else {
-                    args->structureInputDescriptor->readBytes(0, inBuf, inLen);
+                if (prc != kIOReturnSuccess) {
+                    IOFreeData(inBuf, inLen);
+                    return prc;
+                }
+                IOByteCount got = args->structureInputDescriptor->readBytes(0, inBuf, inLen);
+                args->structureInputDescriptor->complete(kIODirectionOut);
+                if (got != inLen) {
+                    IOFreeData(inBuf, inLen);
+                    return kIOReturnVMError;
                 }
             }
         }

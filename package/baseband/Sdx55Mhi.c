@@ -558,7 +558,7 @@ int sdx55_bhi_load_image(struct sdx55_mhi_modem *dev, const void *image, size_t 
     for (unsigned i = 0u; i < SDX55_MHI_POLL_LIMIT; ++i) {
         uint32_t st = bar0_rd32(dev, dev->bhi_base + SDX55_BHI_STATUS_OFF);
         dev->last_bhi_status = st;
-        if (st == 0xFFFFFFFFu) {
+        if (st == 0xFFFFFFFFu || st == 0xDEADBEEFu) {
             delay_ms(dev, 5u);
             continue;
         }
@@ -990,6 +990,22 @@ int sdx55_mhi_poll_chan_rx(struct sdx55_mhi_modem *dev, uint32_t chan, uint32_t 
                 if (candidate < in_ring->nelem) pkt_idx = candidate;
             }
             if (len > cap || len > in_ring->pkt_bufs[pkt_idx].size) {
+                ev_tres[slot].dword1 = 0u;
+                dma_sync_range(dev, &ev_tres[slot], sizeof(ev_tres[slot]));
+                advance_er_rp(dev, er_idx, slot + 1u);
+                in_ring->rp_idx = (pkt_idx + 1u) % in_ring->nelem;
+
+                struct sdx55_mhi_tre *in_tres = (struct sdx55_mhi_tre *)in_ring->ring_buf.cpu;
+                in_tres[pkt_idx].ptr = in_ring->pkt_bufs[pkt_idx].iova;
+                in_tres[pkt_idx].dword0 = (uint32_t)in_ring->pkt_bufs[pkt_idx].size;
+                in_tres[pkt_idx].dword1 = (SDX55_MHI_TRE_TYPE_TRANSFER << SDX55_MHI_TRE_TYPE_SHIFT) | SDX55_MHI_TRE_IEOT;
+                dma_sync_range(dev, &in_tres[pkt_idx], sizeof(in_tres[pkt_idx]));
+                in_ring->wp_idx = pkt_idx;
+                uint64_t wp = in_ring->ring_buf.iova + in_ring->wp_idx * sizeof(struct sdx55_mhi_tre);
+                struct sdx55_mhi_chan_ctxt *ch_c = (struct sdx55_mhi_chan_ctxt *)dev->chan_ctxt_buf.cpu;
+                ch_c[chan].wp = wp;
+                dma_sync_range(dev, (uint8_t *)&ch_c[chan] + offsetof(struct sdx55_mhi_chan_ctxt, wp), sizeof(ch_c[chan].wp));
+                ring_doorbell(dev, in_ring->db_off, wp);
                 return SDX55_ERR_NOMEM;
             }
             dma_sync_range(dev, in_ring->pkt_bufs[pkt_idx].cpu, len);
