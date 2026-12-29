@@ -89,8 +89,8 @@
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "65e47b29dbf8d4facc8ff659d26c93ed47c6d84f0b5a27e351d3cec42bf390f0",
-      "bytes": 196618
+      "sha256": "ddbed365c5b8f0b448f4590a35eed3b9dfb1a15fd4c0085eb8454fce8c3f3f83",
+      "bytes": 199618
     },
     {
       "path": "package/usb/EnumaLastHangCore.h",
@@ -672,7 +672,7 @@
         },
         {
           "path": "package/keystore/NativeKeyStoreEvents.cpp",
-          "sha256": "5bd412847106b20cacf568d0b805424900675209960316f4e0d84704c03da459",
+          "sha256": "e8b2691d98f66c2e97c1800009420e088d08427d37055d5e30542e3da346d8cb",
           "kind": "source"
         },
         {
@@ -6005,7 +6005,7 @@
         },
         {
           "path": "../uefi-enuma/Build/enumaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd",
-          "sha256": "819f1d565d856f32988d7e4e3963d411f037e125d111501abb3de3cfa5bebd21",
+          "sha256": "1dd7c693b7a8a74a69f03ce57de8530e9183ba8d0e288320b35c0ddac831c1a8",
           "kind": "external"
         },
         {

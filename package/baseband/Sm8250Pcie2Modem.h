@@ -206,6 +206,29 @@ extern "C" {
 #define PCI_COMMAND_MASTER              (1u << 2)
 #define PCI_COMMAND_INTX_DISABLE        (1u << 10)
 
+// PMX55 (pmxprairie@8) PON peripheral for SDX55M hardware reset (verified from fdt-live.dts + qpnp-power-on.c / esoc-mdm-pon.c).
+// HARD SAFETY INVARIANT: ONLY target PPID 0x0808 (USID=0x08, PID=0x08). NEVER touch main PM8150 (0x008)!
+#define SM8250_PMX55_PON_PPID           0x0808u
+#define SM8250_PMX55_PON_PERPH_TYPE_OFF 0x04u
+#define SM8250_PMX55_PON_PERPH_TYPE     0x01u
+#define SM8250_PMX55_PON_PERPH_SUBTYPE_OFF 0x05u
+#define SM8250_PMX55_PON_GEN2_PRI       0x04u
+#define SM8250_PMX55_PON_GEN2_SEC       0x05u
+#define SM8250_PMX55_PON_SW_RST_S2_CTL  0x62u
+#define SM8250_PMX55_PON_SW_RST_S2_CTL2 0x63u
+#define SM8250_PMX55_PON_SW_RST_GO      0x64u
+#define SM8250_PMX55_PON_RESET_EN       0x80u
+#define SM8250_PMX55_PON_SW_RST_GO_VAL  0xA5u
+#define SM8250_PMX55_PON_WARM_RESET     0x01u
+#define SM8250_PMX55_PON_HARD_RESET     0x07u
+
+struct sm8250_spmi_reg_ops {
+    void *ctx;
+    int (*read8)(void *ctx, uint8_t reg, uint8_t *out);
+    int (*write8)(void *ctx, uint8_t reg, uint8_t val);
+    void (*delay_us)(void *ctx, unsigned us);
+};
+
 // Error codes.
 #define SM8250_PCIE2_OK                 0
 #define SM8250_PCIE2_ERR_PARAM          (-1)
@@ -239,6 +262,7 @@ struct sm8250_pcie2_ops {
     int (*clock_enable)(void *ctx, int enable);
     int (*regulator_enable)(void *ctx, int enable);
     void (*delay_us)(void *ctx, unsigned us);
+    int (*modem_reset)(void *ctx, int hard_reset);
 };
 
 struct sm8250_pcie2_modem {
@@ -279,6 +303,7 @@ int sm8250_pcie2_smmu_attach_rc_and_ep(struct sm8250_pcie2_modem *pcie, uint16_t
 int sm8250_pcie2_program_iatu_outbound(struct sm8250_pcie2_modem *pcie, unsigned idx,
                                        uint8_t type, uint64_t cpu_addr,
                                        uint64_t pci_addr, uint32_t size);
+int sm8250_pcie2_pmx55_pon_reset(uint32_t ppid, const struct sm8250_spmi_reg_ops *spmi, int hard_reset);
 int sm8250_pcie2_mdm_power_on(struct sm8250_pcie2_modem *pcie, unsigned status_poll_limit);
 int sm8250_pcie2_mdm_is_errfatal(const struct sm8250_pcie2_modem *pcie);
 int sm8250_pcie2_init(struct sm8250_pcie2_modem *pcie, const struct sm8250_pcie2_ops *ops);

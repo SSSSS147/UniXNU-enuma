@@ -153,8 +153,9 @@ enum sdx55_mhi_ee {
 #define SDX55_SAHARA_CMD_RESET          0x07u
 #define SDX55_SAHARA_CMD_RESET_RESP     0x08u
 #define SDX55_SAHARA_CMD_MEMORY_DEBUG   0x09u
-#define SDX55_SAHARA_CMD_CMD_READY      0x0Au
-#define SDX55_SAHARA_CMD_SWITCH_MODE    0x0Bu
+#define SDX55_SAHARA_CMD_MEMORY_READ    0x0Au
+#define SDX55_SAHARA_CMD_CMD_READY      0x0Bu
+#define SDX55_SAHARA_CMD_SWITCH_MODE    0x0Cu
 #define SDX55_SAHARA_CMD_CMD_EXEC       0x0Du
 #define SDX55_SAHARA_CMD_CMD_EXEC_RESP  0x0Eu
 #define SDX55_SAHARA_CMD_MEMORY_DEBUG64 0x10u
@@ -162,6 +163,8 @@ enum sdx55_mhi_ee {
 
 // QRTR v1 constants (aligned with Linux include/uapi/linux/qrtr.h).
 #define SDX55_QRTR_VERSION_1            1u
+#define SDX55_QRTR_VERSION_2            3u
+#define SDX55_QRTR_HDR_V2_SIZE          16u
 #define SDX55_QRTR_PORT_CTRL            0xFFFFFFFEu
 #define SDX55_QRTR_TYPE_DATA            1u
 #define SDX55_QRTR_TYPE_HELLO           2u
@@ -407,6 +410,10 @@ int sdx55_qrtr_encode(uint8_t *out, size_t cap, size_t *out_len,
                       uint8_t type, uint32_t src_node, uint32_t src_port,
                       uint32_t dst_node, uint32_t dst_port,
                       const void *payload, uint32_t payload_len);
+int sdx55_qrtr_encode_v2(uint8_t *out, size_t cap, size_t *out_len,
+                         uint8_t type, uint32_t src_node, uint32_t src_port,
+                         uint32_t dst_node, uint32_t dst_port,
+                         const void *payload, uint32_t payload_len);
 int sdx55_qrtr_encode_hello(uint8_t *out, size_t cap, size_t *out_len, uint32_t local_node);
 int sdx55_qrtr_encode_del_client(uint8_t *out, size_t cap, size_t *out_len,
                                  uint32_t local_node, uint32_t local_port);

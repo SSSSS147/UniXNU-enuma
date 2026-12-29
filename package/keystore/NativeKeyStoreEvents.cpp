@@ -540,8 +540,9 @@ public:
         size_t outLen = outCap;
 
         // Lock order invariant: g_acm_lock -> g_aks_lock.
-        const uint32_t acm_cmd = (uint32_t)inBuf[0] | ((uint32_t)inBuf[1] << 8) |
-                                 ((uint32_t)inBuf[2] << 16) | ((uint32_t)inBuf[3] << 24);
+        // Packet header: inBuf[0..3] = 'DRCS' magic (0x53435244), inBuf[4..7] = cmd_id (LE32).
+        const uint32_t acm_cmd = (uint32_t)inBuf[4] | ((uint32_t)inBuf[5] << 8) |
+                                 ((uint32_t)inBuf[6] << 16) | ((uint32_t)inBuf[7] << 24);
         __atomic_fetch_add(&g_acm_cmds, 1u, __ATOMIC_RELAXED);
         if (acm_cmd < 64u) {
             __atomic_fetch_or(&g_acm_cmd_mask, 1ULL << acm_cmd, __ATOMIC_RELAXED);
@@ -1126,7 +1127,14 @@ public:
         case kSelExtendedDeviceState: {
             if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
             uint8_t der[160];
-            size_t n = native_aks_encode_state(der, sizeof der, enuma_pkb_get_sls(&g_kb));
+            uint32_t sls;
+            if (g_aks_lock) IOLockLock(g_aks_lock);
+            struct KeybagSlot *slot = (args->scalarInputCount == 1 && args->scalarInput)
+                ? getBagSlotLocked(args->scalarInput[0])
+                : nullptr;
+            sls = enuma_pkb_get_sls(slot ? &slot->kb : &g_kb);
+            if (g_aks_lock) IOLockUnlock(g_aks_lock);
+            size_t n = native_aks_encode_state(der, sizeof der, sls);
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
             break;

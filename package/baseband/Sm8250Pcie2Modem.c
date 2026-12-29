@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define PCIE2_PHY_POLL_LIMIT    1000u
-#define PCIE2_LINK_POLL_LIMIT   5000u
+#define PCIE2_LINK_POLL_LIMIT   10000u
 #define GCC_POLL_LIMIT          500u
 #define RSC_POLL_LIMIT          500u
 #define PCI_CAP_ID_MSI          0x05u
@@ -299,6 +299,15 @@ int sm8250_pcie2_power_rails_enable(struct sm8250_pcie2_modem *pcie, const uint8
         }
         if (rc != SM8250_PCIE2_OK) return rc;
     }
+    // Vote xo.lvl ARC (0x3) for bi_tcxo (pcie_2_ref_clk_src = RPMH_CXO_CLK) if present in cmd-db.
+    {
+        uint32_t xo_addr = 0u;
+        int xo_rc = sm8250_pcie2_cmd_db_lookup_addr(cmd_db, cmd_db_bytes, "xo.lvl", &xo_addr);
+        if (xo_rc == SM8250_PCIE2_OK) {
+            rc = sm8250_pcie2_rsc_arc_vote(pcie, xo_addr, 0x3u);
+            if (rc != SM8250_PCIE2_OK) return rc;
+        }
+    }
     return SM8250_PCIE2_OK;
 }
 
@@ -586,6 +595,49 @@ int sm8250_pcie2_mdm_is_errfatal(const struct sm8250_pcie2_modem *pcie) {
     return pcie->ops->gpio_get(pcie->ops->ctx, SM8250_MDM_GPIO_MDM2AP_ERRFATAL) != 0;
 }
 
+int sm8250_pcie2_pmx55_pon_reset(uint32_t ppid, const struct sm8250_spmi_reg_ops *spmi, int hard_reset) {
+    // HARD SAFETY INVARIANT: ONLY allow PMX55 PON (USID=0x08, PID=0x08 -> PPID=0x0808).
+    // NEVER touch main PM8150 (USID=0x00, PPID=0x008) or issue SHUTDOWN (0x04)!
+    if (ppid != SM8250_PMX55_PON_PPID ||
+        ((ppid >> 8) & 0xFu) != 0x8u ||
+        (ppid & 0xFFu) != 0x08u) {
+        return SM8250_PCIE2_ERR_PARAM;
+    }
+    if (!spmi || !spmi->read8 || !spmi->write8) {
+        return SM8250_PCIE2_ERR_PARAM;
+    }
+
+    uint8_t perph_type = 0u;
+    uint8_t perph_subtype = 0u;
+    if (spmi->read8(spmi->ctx, SM8250_PMX55_PON_PERPH_TYPE_OFF, &perph_type) != 0 ||
+        spmi->read8(spmi->ctx, SM8250_PMX55_PON_PERPH_SUBTYPE_OFF, &perph_subtype) != 0) {
+        return SM8250_PCIE2_ERR_IO;
+    }
+    if (perph_type != SM8250_PMX55_PON_PERPH_TYPE ||
+        (perph_subtype != SM8250_PMX55_PON_GEN2_PRI &&
+         perph_subtype != SM8250_PMX55_PON_GEN2_SEC)) {
+        return SM8250_PCIE2_ERR_NODEV;
+    }
+
+    const uint8_t rst_type = hard_reset ? SM8250_PMX55_PON_HARD_RESET : SM8250_PMX55_PON_WARM_RESET;
+    // Exact qpnp_pon_modem_pwr_off() sequence for GEN2 PON (no PS_HOLD 0x5A/0x5B, no SEC_ACCESS 0xD0).
+    if (spmi->write8(spmi->ctx, SM8250_PMX55_PON_SW_RST_S2_CTL2, 0x00u) != 0) {
+        return SM8250_PCIE2_ERR_IO;
+    }
+    if (spmi->delay_us) spmi->delay_us(spmi->ctx, 500u);
+    if (spmi->write8(spmi->ctx, SM8250_PMX55_PON_SW_RST_S2_CTL, rst_type) != 0) {
+        return SM8250_PCIE2_ERR_IO;
+    }
+    if (spmi->write8(spmi->ctx, SM8250_PMX55_PON_SW_RST_S2_CTL2, SM8250_PMX55_PON_RESET_EN) != 0) {
+        return SM8250_PCIE2_ERR_IO;
+    }
+    if (spmi->delay_us) spmi->delay_us(spmi->ctx, 500u);
+    if (spmi->write8(spmi->ctx, SM8250_PMX55_PON_SW_RST_GO, SM8250_PMX55_PON_SW_RST_GO_VAL) != 0) {
+        return SM8250_PCIE2_ERR_IO;
+    }
+    return SM8250_PCIE2_OK;
+}
+
 int sm8250_pcie2_mdm_power_on(struct sm8250_pcie2_modem *pcie, unsigned status_poll_limit) {
     int rc = validate_pcie(pcie);
     if (rc != SM8250_PCIE2_OK) return rc;
@@ -593,13 +645,32 @@ int sm8250_pcie2_mdm_power_on(struct sm8250_pcie2_modem *pcie, unsigned status_p
 
     if (pcie->ops->gpio_set) {
         (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_PCIE2_GPIO_PERST, 0);
-        // Warm-reboot guard: if modem already reports status high, hold a clean 20ms reset pulse.
+        (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_ERRFATAL, 0);
+        (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_STATUS, 0);
+    }
+
+    if (pcie->ops->modem_reset) {
+        // Use PMX55 PPID 0x0808 HARD_RESET (0x07) so any prior AMSS/SBL/SYS_ERR state is cleanly cleared back to PBL.
+        rc = pcie->ops->modem_reset(pcie->ops->ctx, 1);
+        if (rc != SM8250_PCIE2_OK) return rc;
+        if (pcie->ops->gpio_set) {
+            (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_STATUS, 1);
+        }
+        if (pcie->ops->gpio_get &&
+            pcie->ops->gpio_get(pcie->ops->ctx, SM8250_MDM_GPIO_MDM2AP_ERRFATAL) != 0) {
+            return SM8250_PCIE2_ERR_MODEM_FATAL;
+        }
+        // In PBL, MDM2AP_STATUS stays 0 until AMSS boots; do not block waiting for it.
+        pcie->mdm_ready = 1;
+        return SM8250_PCIE2_OK;
+    }
+
+    if (pcie->ops->gpio_set) {
+        // Fallback when modem_reset callback is absent (legacy host tests).
         if (pcie->ops->gpio_get &&
             pcie->ops->gpio_get(pcie->ops->ctx, SM8250_MDM_GPIO_MDM2AP_STATUS) != 0) {
-            (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_STATUS, 0);
             delay_us(pcie, 20000u);
         }
-        (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_ERRFATAL, 0);
         (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_STATUS, 1);
     }
 

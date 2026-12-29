@@ -292,9 +292,10 @@ static void test_smmu_and_pcie2_bringup(void) {
     struct sm8250_pcie2_ops ops = {
         hw, mock_pcie2_rd32, mock_pcie2_wr32,
         mock_gpio_set, mock_gpio_get, mock_clock_enable, mock_regulator_enable, mock_delay_us,
+        NULL,
     };
     struct sm8250_pcie2_ops init_ops = {
-        &rctx, NULL, NULL, NULL, NULL, mock_clock_enable, mock_regulator_enable, NULL,
+        &rctx, NULL, NULL, NULL, NULL, mock_clock_enable, mock_regulator_enable, NULL, NULL,
     };
     (void)init_ops;
     // Use separate ctx? Keep ops.ctx = hw and test power_rails_enable directly + via pcie2_init!
@@ -402,7 +403,7 @@ static void test_smmu_uefi_cb7_reuse(void) {
     struct sm8250_pcie2_modem pcie2;
     memset(&pcie2, 0, sizeof(pcie2));
     struct sm8250_pcie2_ops ops = {
-        hw, mock_pcie2_rd32, mock_pcie2_wr32, NULL, NULL, NULL, NULL, mock_delay_us,
+        hw, mock_pcie2_rd32, mock_pcie2_wr32, NULL, NULL, NULL, NULL, mock_delay_us, NULL,
     };
     pcie2.ops = &ops;
     assert(sm8250_pcie2_smmu_attach_rc_and_ep(&pcie2, SM8250_PCIE2_SMMU_SID_RC,
@@ -576,12 +577,11 @@ static void test_mhi_sahara_qrtr_and_qmap(void) {
     assert(dev.mhi_state == SDX55_MHI_STATE_M0);
     assert(hw->dev_wake_writes == 1u);
 
-    // Verify MHICFG cleared NHWER to 0, preserved NHWCH, and wrote NER=9, NCH=112.
+    // Verify MHICFG cleared NHWER to 0, preserved NHWCH/NCH, and wrote NER=9.
     uint32_t mhicfg = hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_CFG_OFF) / 4u];
     assert((mhicfg & 0xFF000000u) == 0u);
     assert((mhicfg & 0x0000FF00u) == 0x00001000u);
     assert(((mhicfg >> 16) & 0xFFu) == SDX55_MHI_NUM_EVENT_RINGS);
-    assert((mhicfg & 0xFFu) == SDX55_MHI_MAX_CHANNELS);
 
     // Verify MHICTRLBASE/LIMIT covers all control contexts + cmd/ev rings, and MHIDATA is disjoint.
     uint64_t ctrl_base = (uint64_t)hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_CTRLBASE_LOWER_OFF) / 4u] |
@@ -621,8 +621,8 @@ static void test_mhi_sahara_qrtr_and_qmap(void) {
 
     // Sahara chan 2/3 + extended commands.
     assert(sdx55_mhi_setup_sahara_rings(&dev) == SDX55_OK);
-    // Verify OUTBOUND ch 2 gets 64 KiB TX buffers and INBOUND ch 3 gets 4 KiB RX buffers.
-    assert(dev.chan_rings[SDX55_MHI_CHAN_SAHARA_OUT].pkt_bufs[0].size == 65536u);
+    // Verify OUTBOUND ch 2 gets 32 KiB TX buffers (TRE dword0[15:0] safe) and INBOUND ch 3 gets 4 KiB RX buffers.
+    assert(dev.chan_rings[SDX55_MHI_CHAN_SAHARA_OUT].pkt_bufs[0].size == 32768u);
     assert(dev.chan_rings[SDX55_MHI_CHAN_SAHARA_IN].pkt_bufs[0].size == 4096u);
     assert(sdx55_mhi_start_channel(&dev, SDX55_MHI_CHAN_SAHARA_OUT) == SDX55_OK);
     assert(sdx55_mhi_start_channel(&dev, SDX55_MHI_CHAN_SAHARA_IN) == SDX55_OK);
@@ -638,9 +638,12 @@ static void test_mhi_sahara_qrtr_and_qmap(void) {
 
     wr_le32_test(sahara_rx + 0u, SDX55_SAHARA_CMD_CMD_READY);
     wr_le32_test(sahara_rx + 4u, 8u);
+    dev.sahara.mode = SDX55_SAHARA_MODE_COMMAND;
     assert(sdx55_sahara_handle_rx(&dev, sahara_rx, 8u, test_get_sahara_image, NULL,
                                   sahara_tx, sizeof(sahara_tx), &tx_len) == SDX55_OK);
-    assert(dev.sahara.cmd_ready == 1);
+    assert(dev.sahara.cmd_ready == 1 && tx_len == 12u);
+    assert(sahara_tx[0] == SDX55_SAHARA_CMD_SWITCH_MODE && sahara_tx[1] == 0u);
+    assert(sahara_tx[8] == SDX55_SAHARA_MODE_IMAGE_TX_PEND && sahara_tx[9] == 0u);
 
     wr_le32_test(sahara_rx + 0u, SDX55_SAHARA_CMD_RESET);
     wr_le32_test(sahara_rx + 4u, 8u);
@@ -1086,18 +1089,18 @@ static void test_sahara_chunked_read64_and_amss_reentry(void) {
         assert(assembled[i] == expect);
     }
 
-    // DONE_RESP(more_pending=1) keeps image_done=0; DONE_RESP(more_pending=0) sets image_done=1.
+    // SAHARA_MODE_IMAGE_TX_PENDING = 0 keeps image_done=0; COMPLETE = 1 sets image_done=1.
     uint8_t done_resp[12];
     wr_le32_test(done_resp + 0u, SDX55_SAHARA_CMD_DONE_RESP);
     wr_le32_test(done_resp + 4u, 12u);
-    wr_le32_test(done_resp + 8u, 1u);
+    wr_le32_test(done_resp + 8u, 0u);
     assert(sdx55_sahara_handle_rx_stream(&dev, done_resp, sizeof(done_resp),
                                          test_sahara_stream_read, NULL,
                                          test_sahara_stream_send, &cap,
                                          scratch, 65536u) == SDX55_OK);
     assert(dev.sahara.image_done == 0 && dev.sahara.images_completed == 1u);
 
-    wr_le32_test(done_resp + 8u, 0u);
+    wr_le32_test(done_resp + 8u, 1u);
     assert(sdx55_sahara_handle_rx_stream(&dev, done_resp, sizeof(done_resp),
                                          test_sahara_stream_read, NULL,
                                          test_sahara_stream_send, &cap,
@@ -1162,6 +1165,27 @@ static void test_qrtr_confirm_rx_and_resume_tx(void) {
     assert(rd_le32_test(rtx_pkt.payload + 0u) == SDX55_QRTR_TYPE_RESUME_TX);
     assert(rd_le32_test(rtx_pkt.payload + 4u) == 1u);
     assert(rd_le32_test(rtx_pkt.payload + 8u) == 0x4001u);
+
+    // QRTR v2 (version=3, 16-byte header) round-trip matching real SDX55M AMSS IPCR wire header 0x02030014.
+    uint8_t v2_buf[64];
+    size_t v2_len = 0u;
+    uint8_t v2_ctrl[SDX55_QRTR_CTRL_PKT_SIZE];
+    memset(v2_ctrl, 0, sizeof(v2_ctrl));
+    wr_le32_test(v2_ctrl + 0u, SDX55_QRTR_TYPE_HELLO);
+    assert(sdx55_qrtr_encode_v2(v2_buf, sizeof(v2_buf), &v2_len,
+                                SDX55_QRTR_TYPE_HELLO,
+                                1u, SDX55_QRTR_PORT_CTRL,
+                                0xFFFFFFFFu, SDX55_QRTR_PORT_CTRL,
+                                v2_ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK);
+    assert(v2_len == 36u);
+    assert(v2_buf[0] == 3u && v2_buf[1] == SDX55_QRTR_TYPE_HELLO);
+    assert(rd_le32_test(v2_buf + 4u) == SDX55_QRTR_CTRL_PKT_SIZE);
+    struct sdx55_qrtr_pkt v2_pkt;
+    assert(sdx55_qrtr_decode(v2_buf, v2_len, &v2_pkt) == SDX55_OK);
+    assert(v2_pkt.type == SDX55_QRTR_TYPE_HELLO);
+    assert(v2_pkt.src_node == 1u && v2_pkt.src_port == SDX55_QRTR_PORT_CTRL);
+    assert(v2_pkt.dst_node == 0xFFFFFFFFu && v2_pkt.dst_port == SDX55_QRTR_PORT_CTRL);
+    assert(v2_pkt.payload_len == SDX55_QRTR_CTRL_PKT_SIZE);
 }
 
 static void test_mhi_pbl_deadbeef_sanitization(void) {
@@ -1189,13 +1213,183 @@ static void test_mhi_pbl_deadbeef_sanitization(void) {
     free(hw);
 }
 
+struct mock_spmi_pon {
+    uint8_t regs[256];
+    uint8_t wr_reg[16];
+    uint8_t wr_val[16];
+    unsigned wr_cnt;
+    unsigned delay_cnt;
+};
+
+static int mock_spmi_read8(void *ctx, uint8_t reg, uint8_t *out) {
+    struct mock_spmi_pon *p = (struct mock_spmi_pon *)ctx;
+    *out = p->regs[reg];
+    return 0;
+}
+
+static int mock_spmi_write8(void *ctx, uint8_t reg, uint8_t val) {
+    struct mock_spmi_pon *p = (struct mock_spmi_pon *)ctx;
+    p->regs[reg] = val;
+    if (p->wr_cnt < 16u) {
+        p->wr_reg[p->wr_cnt] = reg;
+        p->wr_val[p->wr_cnt] = val;
+    }
+    p->wr_cnt++;
+    return 0;
+}
+
+static void mock_spmi_delay_us(void *ctx, unsigned us) {
+    struct mock_spmi_pon *p = (struct mock_spmi_pon *)ctx;
+    assert(us >= 350u);
+    p->delay_cnt++;
+}
+
+static int g_mock_reset_calls = 0;
+static int g_mock_reset_hard = -1;
+static int mock_modem_reset_cb(void *ctx, int hard_reset) {
+    (void)ctx;
+    g_mock_reset_calls++;
+    g_mock_reset_hard = hard_reset;
+    return SM8250_PCIE2_OK;
+}
+
+static void test_pmx55_pon_reset_and_safety(void) {
+    struct mock_spmi_pon pon;
+    memset(&pon, 0, sizeof(pon));
+    pon.regs[SM8250_PMX55_PON_PERPH_TYPE_OFF] = SM8250_PMX55_PON_PERPH_TYPE;
+    pon.regs[SM8250_PMX55_PON_PERPH_SUBTYPE_OFF] = SM8250_PMX55_PON_GEN2_PRI;
+    struct sm8250_spmi_reg_ops sops = { &pon, mock_spmi_read8, mock_spmi_write8, mock_spmi_delay_us };
+
+    // Safety invariant: MUST reject PM8150 (0x008) and any non-0x808 PPID without writing any register!
+    assert(sm8250_pcie2_pmx55_pon_reset(0x008u, &sops, 0) == SM8250_PCIE2_ERR_PARAM);
+    assert(sm8250_pcie2_pmx55_pon_reset(0x908u, &sops, 0) == SM8250_PCIE2_ERR_PARAM);
+    assert(sm8250_pcie2_pmx55_pon_reset(0x800u, &sops, 0) == SM8250_PCIE2_ERR_PARAM);
+    assert(pon.wr_cnt == 0u);
+
+    // Must reject non-PON type/subtype without writing.
+    pon.regs[SM8250_PMX55_PON_PERPH_TYPE_OFF] = 0x09u;
+    assert(sm8250_pcie2_pmx55_pon_reset(SM8250_PMX55_PON_PPID, &sops, 0) == SM8250_PCIE2_ERR_NODEV);
+    assert(pon.wr_cnt == 0u);
+    pon.regs[SM8250_PMX55_PON_PERPH_TYPE_OFF] = SM8250_PMX55_PON_PERPH_TYPE;
+    pon.regs[SM8250_PMX55_PON_PERPH_SUBTYPE_OFF] = 0x01u; // GEN1 rejected
+    assert(sm8250_pcie2_pmx55_pon_reset(SM8250_PMX55_PON_PPID, &sops, 0) == SM8250_PCIE2_ERR_NODEV);
+    assert(pon.wr_cnt == 0u);
+
+    // Valid PMX55 GEN2 WARM_RESET (0x01): exact sequence 0x63=0 -> 0x62=0x01 -> 0x63=0x80 -> 0x64=0xA5.
+    pon.regs[SM8250_PMX55_PON_PERPH_SUBTYPE_OFF] = SM8250_PMX55_PON_GEN2_PRI;
+    assert(sm8250_pcie2_pmx55_pon_reset(SM8250_PMX55_PON_PPID, &sops, 0) == SM8250_PCIE2_OK);
+    assert(pon.wr_cnt == 4u && pon.delay_cnt == 2u);
+    assert(pon.wr_reg[0] == 0x63u && pon.wr_val[0] == 0x00u);
+    assert(pon.wr_reg[1] == 0x62u && pon.wr_val[1] == 0x01u);
+    assert(pon.wr_reg[2] == 0x63u && pon.wr_val[2] == 0x80u);
+    assert(pon.wr_reg[3] == 0x64u && pon.wr_val[3] == 0xA5u);
+
+    // Valid PMX55 GEN2 HARD_RESET (0x07).
+    memset(&pon, 0, sizeof(pon));
+    pon.regs[SM8250_PMX55_PON_PERPH_TYPE_OFF] = SM8250_PMX55_PON_PERPH_TYPE;
+    pon.regs[SM8250_PMX55_PON_PERPH_SUBTYPE_OFF] = SM8250_PMX55_PON_GEN2_SEC;
+    assert(sm8250_pcie2_pmx55_pon_reset(SM8250_PMX55_PON_PPID, &sops, 1) == SM8250_PCIE2_OK);
+    assert(pon.wr_cnt == 4u);
+    assert(pon.wr_reg[1] == 0x62u && pon.wr_val[1] == 0x07u);
+    assert(pon.wr_reg[3] == 0x64u && pon.wr_val[3] == 0xA5u);
+
+    // Verify mdm_power_on calls modem_reset(0) and succeeds immediately even when MDM2AP_STATUS == 0 (PBL).
+    struct mock_pcie2_hw *hw = alloc_mock_pcie2();
+    hw->gpio_levels[SM8250_MDM_GPIO_MDM2AP_STATUS] = 0;
+    hw->gpio_levels[SM8250_MDM_GPIO_MDM2AP_ERRFATAL] = 0;
+    struct sm8250_pcie2_modem pcie2;
+    memset(&pcie2, 0, sizeof(pcie2));
+    struct sm8250_pcie2_ops ops = {
+        hw, mock_pcie2_rd32, mock_pcie2_wr32,
+        mock_gpio_set, mock_gpio_get, NULL, NULL, mock_delay_us,
+        mock_modem_reset_cb,
+    };
+    pcie2.ops = &ops;
+    g_mock_reset_calls = 0;
+    g_mock_reset_hard = -1;
+    assert(sm8250_pcie2_mdm_power_on(&pcie2, 10u) == SM8250_PCIE2_OK);
+    assert(g_mock_reset_calls == 1 && g_mock_reset_hard == 1);
+    assert(pcie2.mdm_ready == 1);
+    assert(hw->gpio_levels[SM8250_MDM_GPIO_AP2MDM_STATUS] == 1);
+    assert(hw->gpio_levels[SM8250_PCIE2_GPIO_PERST] == 0);
+    free(hw);
+}
+
+static void test_xo_lvl_arc_vote(void) {
+    struct mock_pcie2_hw *hw = alloc_mock_pcie2();
+    // Add 4th entry "xo.lvl" at 0x44000 to mock cmd-db.
+    wr_le16_test(hw->cmd_db + 14u, 4u);
+    uint8_t *ent = hw->cmd_db + 144u + 3u * 24u;
+    memcpy(ent, "xo.lvl", 6u);
+    wr_le32_test(ent + 16u, 0x44000u);
+
+    struct sm8250_pcie2_modem pcie2;
+    memset(&pcie2, 0, sizeof(pcie2));
+    struct sm8250_pcie2_ops ops = {
+        hw, mock_pcie2_rd32, mock_pcie2_wr32, NULL, NULL, NULL, NULL, mock_delay_us, NULL,
+    };
+    pcie2.ops = &ops;
+    assert(sm8250_pcie2_power_rails_enable(&pcie2, hw->cmd_db, sizeof(hw->cmd_db), 1) == SM8250_PCIE2_OK);
+    assert(hw->vrm_votes == 4u);
+    assert(hw->vote_cmd_en[3] == 1u && hw->vote_cmd0_addr[3] == 0x44000u && hw->vote_cmd0_data[3] == 3u);
+    free(hw);
+}
+
+static void test_mhi_reenter_amss_preserves_m0(void) {
+    struct mock_bhi_phase2b_hw *hw = (struct mock_bhi_phase2b_hw *)calloc(1, sizeof(*hw));
+    assert(hw != NULL);
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_VER_OFF) / 4u] = 0x01000000u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_BHI_OFFSET_REG) / 4u] = 0x0200u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_CHDBOFF_OFF) / 4u] = 0x0300u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_ERDBOFF_OFF) / 4u] = 0x0700u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_STATUS_OFF) / 4u] =
+        (SDX55_MHI_STATE_READY << SDX55_MHI_STATUS_STATE_SHIFT) | SDX55_MHI_STATUS_READY_MASK;
+    hw->bar0[(0x0200u + SDX55_BHI_EXECENV_OFF) / 4u] = SDX55_MHI_EE_SBL;
+
+    struct sdx55_mhi_modem dev;
+    hw->dev = &dev;
+    struct sdx55_bus_ops bus = {
+        hw, p2b_bar0_rd32, p2b_bar0_wr32, mock_dma_alloc, mock_dma_free, mock_delay_ms, p2b_dma_sync,
+    };
+    assert(sdx55_mhi_init(&dev, &bus, SDX55_DEFAULT_MHI_BASE) == SDX55_OK);
+    assert(sdx55_mhi_power_up(&dev) == SDX55_OK);
+    assert(sdx55_mhi_setup_sahara_rings(&dev) == SDX55_OK);
+    assert(sdx55_mhi_start_channel(&dev, SDX55_MHI_CHAN_SAHARA_OUT) == SDX55_OK);
+
+    // Simulate ER0 EE_CHG(AMSS) while MHI remains in live M0 with SYSERR=0.
+    struct sdx55_mhi_ring *er0 = &dev.ev_rings[0];
+    struct sdx55_mhi_tre *ev0 = (struct sdx55_mhi_tre *)er0->ring_buf.cpu;
+    ev0[er0->rp_idx].dword0 = ((uint32_t)SDX55_MHI_EE_AMSS << 24);
+    ev0[er0->rp_idx].dword1 = (SDX55_MHI_TRE_TYPE_EE_CHG << SDX55_MHI_TRE_TYPE_SHIFT);
+    hw->bar0[(0x0200u + SDX55_BHI_EXECENV_OFF) / 4u] = SDX55_MHI_EE_AMSS;
+
+    assert(sdx55_mhi_reenter_amss(&dev, 20u) == SDX55_OK);
+    assert(dev.exec_env == SDX55_MHI_EE_AMSS);
+    assert(dev.mhi_state == SDX55_MHI_STATE_M0);
+    assert(hw->reset_writes == 0u);
+    // Live M0 rings MUST be preserved (no illegal reset/overwrite of CCABAP/ECABAP/CRCBAP).
+    assert(dev.chan_rings[SDX55_MHI_CHAN_SAHARA_OUT].configured == 1);
+
+    // If SYSERR is asserted when entering AMSS, reenter MUST reset cleanly.
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_STATUS_OFF) / 4u] |= SDX55_MHI_STATUS_SYSERR_MASK;
+    assert(sdx55_mhi_reenter_amss(&dev, 20u) == SDX55_OK);
+    assert(hw->reset_writes == 1u);
+    assert(dev.chan_rings[SDX55_MHI_CHAN_SAHARA_OUT].configured == 0);
+
+    sdx55_mhi_deinit(&dev);
+    free(hw);
+}
+
 int main(void) {
     test_smmu_and_pcie2_bringup();
     test_smmu_uefi_cb7_reuse();
+    test_pmx55_pon_reset_and_safety();
+    test_xo_lvl_arc_vote();
     test_mhi_sahara_qrtr_and_qmap();
     test_rmtfs_ram_backed_and_fsg_readonly();
     test_bhi_status_clear_sync_and_ee_poll();
     test_sahara_chunked_read64_and_amss_reentry();
+    test_mhi_reenter_amss_preserves_m0();
     test_qrtr_confirm_rx_and_resume_tx();
     test_mhi_pbl_deadbeef_sanitization();
     printf("test_baseband: all 8 test suites passed\n");

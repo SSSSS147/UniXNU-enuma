@@ -121,6 +121,7 @@ extern "C" void enuma_wifi_stack_snapshot(char *out, size_t cap) __attribute__((
 extern "C" int enuma_wifi_stack_scan_now(void) __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_baseband_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_baseband_bhi_diag[8] __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_baseband_mhi_diag[8] __attribute__((weak_import));
 extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
@@ -814,15 +815,20 @@ static struct enuma_cpu_trace_slot g_prev_cpu_trace[ENUMA_CPU_TRACE_SLOTS] = {};
 static uint32_t g_prev_cpu_trace_valid = 0u;
 
 // Disjoint 64 KiB UEFI previous-boot console tail snapshot (0xB03F0000, written by RamoopsLogLib RamLogReset()).
-#define ENUMA_PREV_UEFI_PHYS  UINT64_C(0xB03F0000)
-#define ENUMA_PREV_UEFI_SIZE  0x10000u
-#define ENUMA_PREV_UEFI_HDR   16u
-#define ENUMA_PREV_UEFI_CAP   (ENUMA_PREV_UEFI_SIZE - ENUMA_PREV_UEFI_HDR)
-#define ENUMA_PREV_UEFI_MAGIC UINT32_C(0x474F4C55) /* "ULOG" */
-#define ENUMA_PREV_UEFI_VER   1u
+#define ENUMA_PREV_UEFI_PHYS   UINT64_C(0xB03F0000)
+#define ENUMA_PREV_UEFI_SIZE   0x10000u
+#define ENUMA_PREV_UEFI_HDR_V1 16u
+#define ENUMA_PREV_UEFI_HDR_V2 24u
+#define ENUMA_PREV_UEFI_CAP    (ENUMA_PREV_UEFI_SIZE - ENUMA_PREV_UEFI_HDR_V1)
+#define ENUMA_PREV_UEFI_MAGIC  UINT32_C(0x474F4C55) /* "ULOG" */
+#define ENUMA_PREV_UEFI_VER_V1 1u
+#define ENUMA_PREV_UEFI_VER_V2 2u
 static uint8_t g_prev_uefi_buf[ENUMA_PREV_UEFI_CAP];
+static uint32_t g_prev_uefi_ver = 0u;
 static uint32_t g_prev_uefi_len = 0u;
 static uint32_t g_prev_uefi_crc = 0u;
+static uint32_t g_prev_uefi_gen = 0u;
+static uint32_t g_prev_uefi_cause = 0u;
 static bool g_prev_uefi_valid = false;
 
 static void init_prev_uefi_log(void)
@@ -834,16 +840,28 @@ static void init_prev_uefi_log(void)
     const uint32_t ver   = *reinterpret_cast<const volatile uint32_t *>(m.base + 4);
     const uint32_t len   = *reinterpret_cast<const volatile uint32_t *>(m.base + 8);
     const uint32_t crc   = *reinterpret_cast<const volatile uint32_t *>(m.base + 12);
-    if (magic == ENUMA_PREV_UEFI_MAGIC && ver == ENUMA_PREV_UEFI_VER &&
-        len > 0u && len <= ENUMA_PREV_UEFI_CAP) {
-        const volatile uint8_t *src = m.base + ENUMA_PREV_UEFI_HDR;
-        for (uint32_t i = 0u; i < len; ++i)
-            g_prev_uefi_buf[i] = src[i];
-        const uint32_t got = enuma_lasthang_crc32_bytes(g_prev_uefi_buf, len);
-        if (got == crc) {
-            g_prev_uefi_len = len;
-            g_prev_uefi_crc = crc;
-            g_prev_uefi_valid = true;
+    if (magic == ENUMA_PREV_UEFI_MAGIC &&
+        (ver == ENUMA_PREV_UEFI_VER_V1 || ver == ENUMA_PREV_UEFI_VER_V2)) {
+        const uint32_t hdr = (ver == ENUMA_PREV_UEFI_VER_V2) ? ENUMA_PREV_UEFI_HDR_V2 : ENUMA_PREV_UEFI_HDR_V1;
+        const uint32_t cap = ENUMA_PREV_UEFI_SIZE - hdr;
+        if (len > 0u && len <= cap) {
+            const volatile uint8_t *src = m.base + hdr;
+            for (uint32_t i = 0u; i < len; ++i)
+                g_prev_uefi_buf[i] = src[i];
+            const uint32_t got = enuma_lasthang_crc32_bytes(g_prev_uefi_buf, len);
+            if (got == crc) {
+                g_prev_uefi_ver = ver;
+                g_prev_uefi_len = len;
+                g_prev_uefi_crc = crc;
+                if (ver == ENUMA_PREV_UEFI_VER_V2) {
+                    g_prev_uefi_gen   = *reinterpret_cast<const volatile uint32_t *>(m.base + 16);
+                    g_prev_uefi_cause = *reinterpret_cast<const volatile uint32_t *>(m.base + 20);
+                } else {
+                    g_prev_uefi_gen = 0u;
+                    g_prev_uefi_cause = 0u;
+                }
+                g_prev_uefi_valid = true;
+            }
         }
     }
     m.release();
@@ -1032,9 +1050,9 @@ static void handle_uefi_log_cmd(UsbCdcContext *c)
         (void)tx_write_str(c, "=== END UEFI_LOG ===\r\n");
         return;
     }
-    char hdr[96];
-    snprintf(hdr, sizeof(hdr), "UEFI_LOG magic=ULOG ver=1 len=%u crc=0x%08x\r\n",
-             g_prev_uefi_len, g_prev_uefi_crc);
+    char hdr[128];
+    snprintf(hdr, sizeof(hdr), "UEFI_LOG magic=ULOG ver=%u gen=%u cause=%u len=%u crc=0x%08x\r\n",
+             g_prev_uefi_ver, g_prev_uefi_gen, g_prev_uefi_cause, g_prev_uefi_len, g_prev_uefi_crc);
     (void)tx_write_str(c, hdr);
     const uint32_t chunk = 512u;
     for (uint32_t off = 0u; off < g_prev_uefi_len; off += chunk) {
@@ -3127,6 +3145,17 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                          static_cast<int32_t>(enuma_baseband_bhi_diag[2]), enuma_baseband_bhi_diag[3],
                          enuma_baseband_bhi_diag[4], enuma_baseband_bhi_diag[5],
                          enuma_baseband_bhi_diag[6], enuma_baseband_bhi_diag[7]);
+                tx_enqueue_str(c, line);
+            }
+            if (&enuma_baseband_mhi_diag) {
+                snprintf(line, sizeof(line),
+                         "BB_MHI pbl_st=0x%08x cfg0=0x%08x dbase=0x%08x rst=0x%x ch=0x%08x cc=0x%08x h=%u rx=%u tx=%u\r\n",
+                         enuma_baseband_mhi_diag[0], enuma_baseband_mhi_diag[1],
+                         enuma_baseband_mhi_diag[2], enuma_baseband_mhi_diag[3],
+                         enuma_baseband_mhi_diag[4], enuma_baseband_mhi_diag[5],
+                         enuma_baseband_mhi_diag[6],
+                         (enuma_baseband_mhi_diag[7] >> 16) & 0xFFFFu,
+                         enuma_baseband_mhi_diag[7] & 0xFFFFu);
                 tx_enqueue_str(c, line);
             }
             if (&enuma_baseband_get_probe_line && enuma_baseband_get_probe_line(line, sizeof(line)) > 0) {
