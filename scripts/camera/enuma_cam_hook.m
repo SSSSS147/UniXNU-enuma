@@ -41,6 +41,9 @@
 static NSString *const kEnumaCamDeviceID = @"E0A10001-5A20-4C45-9D11-000000008856";
 static NSString *const kEnumaCamLegacyID = @"enuma-front-ov8856";
 static NSString *const kEnumaCamName = @"enuma Front Camera";
+static NSString *const kEnumaBackDeviceID = @"E0A10001-5A20-4C45-9D11-0000000050C4";
+static NSString *const kEnumaBackLegacyID = @"enuma-back-ov50c40";
+static NSString *const kEnumaBackName = @"enuma Back Camera";
 static const char *const kHookLogPath = "/private/var/log/enuma-cam-hook.log";
 static const off_t kHookLogMaxBytes = 4096;
 
@@ -66,11 +69,17 @@ static _Atomic uint32_t gBackingsHooked = 0u;
 static _Atomic uint32_t gVideoDevHooked = 0u;
 static _Atomic uint32_t gParsedCfgHooked = 0u;
 static _Atomic uint32_t gFmtHooked = 0u;
+static _Atomic uint32_t gGraphHooked = 0u;
+static _Atomic uint32_t gSrcNodeHooked = 0u;
 
 static void (*gOrigHandleChanged)(id, SEL, id) = NULL;
 static id (*gOrigVendorInit)(id, SEL, void *, void *, id) = NULL;
 static id (*gOrigCopyDeviceWithID)(id, SEL, id, int, BOOL, int *) = NULL;
 static id (*gOrigCopyStreamsWithPos)(id, SEL, id, id, BOOL, id, BOOL, int *) = NULL;
+static id (*gOrigCopyStreamsWithUIDs)(id, SEL, id, id, int *) = NULL;
+static BOOL (*gOrigGraphCommit)(id, SEL, long long, NSError **) = NULL;
+static BOOL (*gOrigGraphStart)(id, SEL, NSError **) = NULL;
+static BOOL (*gOrigSrcNodeStart)(id, SEL, NSError **) = NULL;
 static id (*gOrigParsedCfgInit)(id, SEL, id, BOOL, id) = NULL;
 static id (*gOrigBackingsInit)(id, SEL, NSArray *, NSDictionary *, NSDictionary *, NSDictionary *) = NULL;
 static void (*gOrigBackingsAdd)(id, SEL, NSArray *) = NULL;
@@ -164,22 +173,49 @@ static BOOL enuma_is_video_media_type(id mediaType)
     return NO;
 }
 
+static BOOL enuma_str_matches_back(id val)
+{
+    if (![val isKindOfClass:[NSString class]]) return NO;
+    NSString *s = (NSString *)val;
+    return ([s rangeOfString:kEnumaBackDeviceID options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([s rangeOfString:kEnumaBackLegacyID options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([s rangeOfString:kEnumaBackName options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([s rangeOfString:@"50C4" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
+static BOOL enuma_str_matches_front(id val)
+{
+    if (![val isKindOfClass:[NSString class]]) return NO;
+    NSString *s = (NSString *)val;
+    return ([s rangeOfString:kEnumaCamDeviceID options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([s rangeOfString:kEnumaCamLegacyID options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([s rangeOfString:kEnumaCamName options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([s rangeOfString:@"8856" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
 static BOOL enuma_str_matches_camera(id val)
 {
-    if (![val isKindOfClass:[NSString class]]) {
-        return NO;
+    return enuma_str_matches_back(val) || enuma_str_matches_front(val);
+}
+
+static int enuma_dict_target_position(NSDictionary *dict, NSDictionary *attrs)
+{
+    static NSString *const kIdKeys[] = {
+        @"CaptureDeviceID",
+        @"UniqueID",
+        @"DeviceID",
+        @"LocalizedName",
+        @"ModelID",
+    };
+    for (size_t k = 0; k < sizeof(kIdKeys) / sizeof(kIdKeys[0]); ++k) {
+        if (enuma_str_matches_back(attrs[kIdKeys[k]]) || enuma_str_matches_back(dict[kIdKeys[k]])) {
+            return 1; /* Back (OV50C40) */
+        }
+        if (enuma_str_matches_front(attrs[kIdKeys[k]]) || enuma_str_matches_front(dict[kIdKeys[k]])) {
+            return 2; /* Front (OV8856) */
+        }
     }
-    NSString *s = (NSString *)val;
-    if ([s rangeOfString:kEnumaCamDeviceID options:NSCaseInsensitiveSearch].location != NSNotFound) {
-        return YES;
-    }
-    if ([s rangeOfString:kEnumaCamLegacyID options:NSCaseInsensitiveSearch].location != NSNotFound) {
-        return YES;
-    }
-    if ([s rangeOfString:kEnumaCamName options:NSCaseInsensitiveSearch].location != NSNotFound) {
-        return YES;
-    }
-    return NO;
+    return 1; /* Fallback to Back for legacy unnamed external entries */
 }
 
 static BOOL enuma_dict_matches_camera(NSDictionary *dict, NSDictionary *attrs)
@@ -371,11 +407,13 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
             if ([stAttr isKindOfClass:[NSNumber class]]) {
                 fflags |= (((uint32_t)[(NSNumber *)stAttr intValue] & 0xFu) << 12);
             }
-            atomic_store(&gParsedDiag[2], fcnt | fflags);
+            uint32_t ci4 = (atomic_load(&gCallsInfos) & 0xFu) << 28;
+            atomic_store(&gParsedDiag[2], ci4 | (fcnt & 0xFFu) | (fflags & 0x0FFFFF00u));
         }
+        const int targetPos = enuma_dict_target_position(dict, attrs);
         const BOOL needPair = origFmts ? enuma_formats_need_420f_pairing(origFmts) : NO;
         if ([curType isKindOfClass:[NSNumber class]] && curType.intValue == 2 &&
-            [curPos isKindOfClass:[NSNumber class]] && curPos.intValue == 1 &&
+            [curPos isKindOfClass:[NSNumber class]] && curPos.intValue == targetPos &&
             !needPair && !enriched) {
             if (result) [result addObject:entry];
             continue;
@@ -389,7 +427,7 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
         }
         NSMutableDictionary *newAttrs = [attrs mutableCopy];
         newAttrs[@"DeviceType"] = @2; /* BuiltInWideAngleCamera */
-        newAttrs[@"Position"] = @1;   /* Back: Camera.app default on iPad7,1 */
+        newAttrs[@"Position"] = @(targetPos); /* 1=Back (OV50C40), 2=Front (OV8856) */
         if (newAttrs[@"SourceType"] == nil) {
             newAttrs[@"SourceType"] = @1; /* kFigCaptureSourceType_Camera */
         }
@@ -484,6 +522,74 @@ static id hook_copyDeviceWithID(id self, SEL _cmd, id deviceID, int clientID, BO
         }
     }
     return ret;
+}
+
+static id hook_copyStreamsWithUIDs(id self, SEL _cmd, id uids, id device, int *errOut)
+{
+    BOOL isOurs = NO;
+    if (device) {
+        SEL idSel = sel_registerName("deviceID");
+        if ([device respondsToSelector:idSel]) {
+            id devId = ((id (*)(id, SEL))objc_msgSend)(device, idSel);
+            isOurs = enuma_str_matches_camera(devId);
+        }
+    }
+    if (isOurs) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 18));
+    }
+    id ret = gOrigCopyStreamsWithUIDs ? gOrigCopyStreamsWithUIDs(self, _cmd, uids, device, errOut) : nil;
+    if (isOurs) {
+        if ([ret isKindOfClass:[NSArray class]] && [(NSArray *)ret count] > 0) {
+            atomic_fetch_or(&gParsedDiag[3], (1u << 19));
+        } else if (errOut && *errOut != 0) {
+            uint32_t cur = atomic_load(&gParsedDiag[3]);
+            atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)(*errOut) & 0xFFFFu));
+        }
+        c7_report_all();
+    }
+    return ret;
+}
+
+static BOOL hook_graphCommit(id self, SEL _cmd, long long cfgID, NSError **errOut)
+{
+    atomic_fetch_or(&gParsedDiag[3], (1u << 20));
+    BOOL ok = gOrigGraphCommit ? gOrigGraphCommit(self, _cmd, cfgID, errOut) : NO;
+    if (ok) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 21));
+    } else if (errOut && *errOut) {
+        uint32_t cur = atomic_load(&gParsedDiag[3]);
+        atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)(*errOut).code & 0xFFFFu));
+    }
+    c7_report_all();
+    return ok;
+}
+
+static BOOL hook_graphStart(id self, SEL _cmd, NSError **errOut)
+{
+    atomic_fetch_or(&gParsedDiag[3], (1u << 22));
+    BOOL ok = gOrigGraphStart ? gOrigGraphStart(self, _cmd, errOut) : NO;
+    if (ok) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 23));
+    } else if (errOut && *errOut) {
+        uint32_t cur = atomic_load(&gParsedDiag[3]);
+        atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)(*errOut).code & 0xFFFFu));
+    }
+    c7_report_all();
+    return ok;
+}
+
+static BOOL hook_srcNodeStart(id self, SEL _cmd, NSError **errOut)
+{
+    atomic_fetch_or(&gParsedDiag[3], (1u << 24));
+    BOOL ok = gOrigSrcNodeStart ? gOrigSrcNodeStart(self, _cmd, errOut) : NO;
+    if (ok) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 25));
+    } else if (errOut && *errOut) {
+        uint32_t cur = atomic_load(&gParsedDiag[3]);
+        atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)(*errOut).code & 0xFFFFu));
+    }
+    c7_report_all();
+    return ok;
 }
 
 static id hook_copyStreamsWithPositions(id self, SEL _cmd, id positions, id deviceTypes, BOOL allowLoss, id device, BOOL reqCtrl, int *errOut)
@@ -802,19 +908,24 @@ static BOOL enuma_enrich_single_format(id fmt, BOOL setDefault)
     NSArray *defaults = enuma_default_session_presets();
 
     id existingPresets = orig[@"AVCaptureSessionPresets"];
-    if (![existingPresets isKindOfClass:[NSArray class]] ||
-        ![(NSArray *)existingPresets containsObject:@"AVCaptureSessionPresetPhoto"]) {
+    if (![existingPresets isKindOfClass:[NSArray class]]) {
         if (!d) d = [orig mutableCopy];
-        if ([existingPresets isKindOfClass:[NSArray class]] && [(NSArray *)existingPresets count] > 0) {
-            NSMutableArray *merged = [(NSArray *)existingPresets mutableCopy];
-            for (NSString *p in defaults) {
-                if (![merged containsObject:p]) [merged addObject:p];
-            }
-            d[@"AVCaptureSessionPresets"] = [merged copy];
-        } else {
-            d[@"AVCaptureSessionPresets"] = defaults;
-        }
+        d[@"AVCaptureSessionPresets"] = defaults;
         changed = YES;
+    } else {
+        NSArray *ep = (NSArray *)existingPresets;
+        NSMutableArray *merged = nil;
+        for (NSString *p in defaults) {
+            if (![ep containsObject:p]) {
+                if (!merged) merged = [ep mutableCopy];
+                [merged addObject:p];
+            }
+        }
+        if (merged) {
+            if (!d) d = [orig mutableCopy];
+            d[@"AVCaptureSessionPresets"] = [merged copy];
+            changed = YES;
+        }
     }
 
     if (orig[@"CaptureStillsFromVideoStream"] == nil) {
@@ -902,19 +1013,49 @@ static BOOL enuma_enrich_single_format(id fmt, BOOL setDefault)
         changed = YES;
     }
 
-    if (orig[@"VideoDefaultMinFrameRatesForPresets"] == nil) {
+    id origMinMap = orig[@"VideoDefaultMinFrameRatesForPresets"];
+    if (![origMinMap isKindOfClass:[NSDictionary class]]) {
         if (!d) d = [orig mutableCopy];
         NSMutableDictionary *minMap = [NSMutableDictionary dictionaryWithCapacity:defaults.count];
         for (NSString *p in defaults) minMap[p] = @15;
         d[@"VideoDefaultMinFrameRatesForPresets"] = [minMap copy];
         changed = YES;
+    } else {
+        NSDictionary *om = (NSDictionary *)origMinMap;
+        NSMutableDictionary *minMap = nil;
+        for (NSString *p in defaults) {
+            if (om[p] == nil) {
+                if (!minMap) minMap = [om mutableCopy];
+                minMap[p] = @15;
+            }
+        }
+        if (minMap) {
+            if (!d) d = [orig mutableCopy];
+            d[@"VideoDefaultMinFrameRatesForPresets"] = [minMap copy];
+            changed = YES;
+        }
     }
-    if (orig[@"VideoDefaultMaxFrameRatesForPresets"] == nil) {
+    id origMaxMap = orig[@"VideoDefaultMaxFrameRatesForPresets"];
+    if (![origMaxMap isKindOfClass:[NSDictionary class]]) {
         if (!d) d = [orig mutableCopy];
         NSMutableDictionary *maxMap = [NSMutableDictionary dictionaryWithCapacity:defaults.count];
         for (NSString *p in defaults) maxMap[p] = @30;
         d[@"VideoDefaultMaxFrameRatesForPresets"] = [maxMap copy];
         changed = YES;
+    } else {
+        NSDictionary *om = (NSDictionary *)origMaxMap;
+        NSMutableDictionary *maxMap = nil;
+        for (NSString *p in defaults) {
+            if (om[p] == nil) {
+                if (!maxMap) maxMap = [om mutableCopy];
+                maxMap[p] = @30;
+            }
+        }
+        if (maxMap) {
+            if (!d) d = [orig mutableCopy];
+            d[@"VideoDefaultMaxFrameRatesForPresets"] = [maxMap copy];
+            changed = YES;
+        }
     }
 
     id wObj = orig[@"Width"];
@@ -970,7 +1111,7 @@ static BOOL enuma_enrich_format_dicts(NSArray *formats)
             ovr = *(uint32_t *)((char *)(__bridge void *)fmt + ivar_getOffset(ovrIv));
         }
         BOOL setDefault = NO;
-        if (!assignedDefault && pix == kEnumaPixFmt420v && ovr == 0u) {
+        if (!assignedDefault && (pix == kEnumaPixFmt420f || pix == kEnumaPixFmt420v) && ovr == 0u) {
             setDefault = YES;
             assignedDefault = YES;
         }
@@ -991,7 +1132,7 @@ static void *hook_copyXPCEncoding(id self, SEL _cmd)
     if (ovrIv) {
         ovr = *(uint32_t *)((char *)(__bridge void *)self + ivar_getOffset(ovrIv));
     }
-    BOOL keepDef = (pix == kEnumaPixFmt420v && ovr == 0u);
+    BOOL keepDef = ((pix == kEnumaPixFmt420f || pix == kEnumaPixFmt420v) && ovr == 0u);
     if (keepDef) {
         Ivar fdIv = enuma_find_format_dict_ivar(self);
         if (fdIv) {
@@ -1046,7 +1187,7 @@ static BOOL hook_isDefaultActive(id self, SEL _cmd)
     SEL fmtSel = sel_registerName("format");
     if ([self respondsToSelector:fmtSel]) {
         uint32_t pix = ((uint32_t (*)(id, SEL))objc_msgSend)(self, fmtSel);
-        if (pix == kEnumaPixFmt420v) {
+        if (pix == kEnumaPixFmt420f || pix == kEnumaPixFmt420v) {
             return YES;
         }
     }
@@ -1105,6 +1246,10 @@ static void try_install_hooks(void)
                 Method mCopyStreams = class_getInstanceMethod(cls, sel_registerName("_copyStreamsWithPositions:deviceTypes:allowsStreamControlLoss:forDevice:requestControl:error:"));
                 if (mCopyStreams) {
                     gOrigCopyStreamsWithPos = (id (*)(id, SEL, id, id, BOOL, id, BOOL, int *))method_setImplementation(mCopyStreams, (IMP)hook_copyStreamsWithPositions);
+                }
+                Method mCopyUIDs = class_getInstanceMethod(cls, sel_registerName("copyStreamsWithUniqueIDs:forDevice:error:"));
+                if (mCopyUIDs) {
+                    gOrigCopyStreamsWithUIDs = (id (*)(id, SEL, id, id, int *))method_setImplementation(mCopyUIDs, (IMP)hook_copyStreamsWithUIDs);
                 }
                 c7_logf("hooked BWFigCaptureDeviceVendor m=%d init=%d copy=%d streams=%d",
                         m != NULL ? 1 : 0, mInitV != NULL ? 1 : 0, mCopy != NULL ? 1 : 0, mCopyStreams != NULL ? 1 : 0);
@@ -1216,6 +1361,36 @@ static void try_install_hooks(void)
             }
         }
     }
+
+    if (!atomic_load(&gGraphHooked)) {
+        Class cls = objc_getClass("BWGraph");
+        if (cls) {
+            uint32_t exp = 0u;
+            if (atomic_compare_exchange_strong(&gGraphHooked, &exp, 1u)) {
+                Method mCom = class_getInstanceMethod(cls, sel_registerName("commitConfigurationWithID:error:"));
+                if (mCom) {
+                    gOrigGraphCommit = (BOOL (*)(id, SEL, long long, NSError **))method_setImplementation(mCom, (IMP)hook_graphCommit);
+                }
+                Method mSt = class_getInstanceMethod(cls, sel_registerName("start:"));
+                if (mSt) {
+                    gOrigGraphStart = (BOOL (*)(id, SEL, NSError **))method_setImplementation(mSt, (IMP)hook_graphStart);
+                }
+            }
+        }
+    }
+
+    if (!atomic_load(&gSrcNodeHooked)) {
+        Class cls = objc_getClass("BWMultiStreamCameraSourceNode");
+        if (cls) {
+            uint32_t exp = 0u;
+            if (atomic_compare_exchange_strong(&gSrcNodeHooked, &exp, 1u)) {
+                Method mSt = class_getInstanceMethod(cls, sel_registerName("start:"));
+                if (mSt) {
+                    gOrigSrcNodeStart = (BOOL (*)(id, SEL, NSError **))method_setImplementation(mSt, (IMP)hook_srcNodeStart);
+                }
+            }
+        }
+    }
 }
 
 static BOOL all_hooks_installed(void)
@@ -1224,7 +1399,9 @@ static BOOL all_hooks_installed(void)
            atomic_load(&gBackingsHooked) &&
            atomic_load(&gVideoDevHooked) &&
            atomic_load(&gParsedCfgHooked) &&
-           atomic_load(&gFmtHooked);
+           atomic_load(&gFmtHooked) &&
+           atomic_load(&gGraphHooked) &&
+           atomic_load(&gSrcNodeHooked);
 }
 
 static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)

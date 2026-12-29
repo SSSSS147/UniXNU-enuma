@@ -942,5 +942,36 @@ int sm8250_pcie2_enable_ep_bar0_and_msi(struct sm8250_pcie2_modem *pcie, uint16_
         pcie->ep_msi_cap_off = msi_off;
     }
 
+    /* Disable ASPM (L0s/L1), CLKREQ, cap MaxReadReq to 128B, and disable L1SS on EP. */
+    uint8_t exp_off = 0u;
+    if (find_pci_cap(pcie, bdf, 0x10u /* PCI_CAP_ID_EXP */, &exp_off) == SM8250_PCIE2_OK) {
+        uint32_t devctl = 0u;
+        if (sm8250_pcie2_cfg_read32(pcie, bdf, (uint16_t)(exp_off + 0x08u), &devctl) == SM8250_PCIE2_OK) {
+            (void)sm8250_pcie2_cfg_write32(pcie, bdf, (uint16_t)(exp_off + 0x08u), devctl & ~(0x7u << 12));
+        }
+        uint32_t lnkctl = 0u;
+        if (sm8250_pcie2_cfg_read32(pcie, bdf, (uint16_t)(exp_off + 0x10u), &lnkctl) == SM8250_PCIE2_OK) {
+            (void)sm8250_pcie2_cfg_write32(pcie, bdf, (uint16_t)(exp_off + 0x10u), lnkctl & ~((0x3u) | (1u << 8)));
+        }
+    }
+    {
+        uint16_t ecap = 0x100u;
+        for (unsigned step = 0u; step < 48u && ecap >= 0x100u && ecap <= 0xFF4u; ++step) {
+            uint32_t ehdr = 0u;
+            if (sm8250_pcie2_cfg_read32(pcie, bdf, ecap, &ehdr) != SM8250_PCIE2_OK ||
+                ehdr == 0u || ehdr == 0xFFFFFFFFu) break;
+            if ((uint16_t)(ehdr & 0xFFFFu) == 0x001Eu /* PCI_EXT_CAP_ID_L1SS */) {
+                uint32_t l1ss_ctl1 = 0u;
+                if (sm8250_pcie2_cfg_read32(pcie, bdf, (uint16_t)(ecap + 0x08u), &l1ss_ctl1) == SM8250_PCIE2_OK) {
+                    (void)sm8250_pcie2_cfg_write32(pcie, bdf, (uint16_t)(ecap + 0x08u), l1ss_ctl1 & ~0xFu);
+                }
+                break;
+            }
+            uint16_t next = (uint16_t)((ehdr >> 20) & 0xFFCu);
+            if (next == 0u || next == ecap) break;
+            ecap = next;
+        }
+    }
+
     return SM8250_PCIE2_OK;
 }

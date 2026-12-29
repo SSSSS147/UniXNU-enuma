@@ -20,8 +20,11 @@ extern "C" {
 #include "Sdx55Mhi.h"
 #include "Sdx55Rmtfs.h"
 #include "Sdx55QmiLoc.h"
+#include "../audio/J716fFat16.h"
 #include "../AppsSmmuLock.h"
 #include "QcomBaseband.h"
+int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 }
 
 #define ENUMA_BB_BAR0_MAP_SIZE   0x00100000ULL
@@ -34,6 +37,8 @@ extern "C" {
 // [1]=last_rc, [2]=ep_vid_did, [3]=bar0_size,
 // [4]=mhi_ver, [5]=exec_env, [6]=mhi_state, [7]=qrtr_ready
 volatile uint32_t enuma_baseband_diag[8] = {};
+// [0]=bhi_base, [1]=vfs_rc, [2]=fat_rc, [3]=last_bhi_status, [4]=last_bhi_errcode, [5]=cb7_fsr, [6]=sahara_imgs, [7]=last_req_id
+volatile uint32_t enuma_baseband_bhi_diag[8] = {};
 }
 
 namespace {
@@ -314,8 +319,8 @@ static int bb_smmu_cb7_init(uint32_t cb)
             bmd->release();
             return SM8250_PCIE2_ERR_NOMEM;
         }
-        // Match SMMU CB7 kDescLeaf (MAIR0[0]=0xFF WB-WA Inner Shareable) + PARF_NO_SNOOP_OVERRIDE=snoop.
-        IOMemoryMap *map = bmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+        // Match SMMU CB7 kDescLeaf (MAIR0[0]=0x44 Normal Non-Cacheable) to eliminate 64B cache-line clobbering across 16B MHI TREs.
+        IOMemoryMap *map = bmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
         if (!map) {
             bmd->complete();
             bmd->release();
@@ -355,7 +360,7 @@ static int bb_smmu_cb7_init(uint32_t cb)
     cb_wr32(0x24u, static_cast<uint32_t>(((pt_pa & kPaMask) | asid_hi) >> 32));
     cb_wr32(0x28u, 0u);
     cb_wr32(0x2Cu, static_cast<uint32_t>(asid_hi >> 32));
-    cb_wr32(0x38u, 0x000044FFu); // MAIR0: attr0=WB (0xFF coherent), attr1=NC (0x44)
+    cb_wr32(0x38u, 0x00004444u); // MAIR0: attr0=NC (0x44 non-cacheable), attr1=NC (0x44)
     cb_wr32(0x3Cu, 0u);
     cb_wr32(0x58u, 0xFFFFFFFFu); // Clear stale FSR
     __asm__ volatile("dsb sy" ::: "memory");
@@ -497,27 +502,75 @@ static int bb_vfs_load_small_file(const char *path, uint8_t **out_buf, size_t *o
     return SDX55_OK;
 }
 
-static const char *bb_sahara_image_path(uint32_t image_id)
+static int bb_ufs_read_cb(void *ctx, uint64_t lba4k, uint32_t count4k, uint8_t *dst)
+{
+    uint32_t lun = *static_cast<const uint32_t *>(ctx);
+    if (!&native_ufs_part_read) return J716F_FAT_ERR_IO;
+    return native_ufs_part_read(lun, lba4k, count4k, dst) ? J716F_FAT_OK : J716F_FAT_ERR_IO;
+}
+
+static bool bb_mount_modem_fat16(J716fFat16Vol *vol, uint32_t *out_lun)
+{
+    if (!vol || !out_lun || !&native_ufs_part_find || !&native_ufs_part_read) return false;
+    uint32_t lun = 0u;
+    uint64_t first = 0u, blocks = 0u;
+    if (!native_ufs_part_find("modem_a", &lun, &first, &blocks) &&
+        !native_ufs_part_find("modem_b", &lun, &first, &blocks)) {
+        return false;
+    }
+    *out_lun = lun;
+    return j716f_fat16_mount(vol, bb_ufs_read_cb, out_lun, first, blocks) == J716F_FAT_OK;
+}
+
+static const char *bb_sahara_image_name(uint32_t image_id)
 {
     switch (image_id) {
-    case 16u: return "/private/var/ngpu/firmware/sdx55m/efs1.bin";
-    case 17u: return "/private/var/ngpu/firmware/sdx55m/efs2.bin";
-    case 20u: return "/private/var/ngpu/firmware/sdx55m/efs3.bin";
-    case 21u: return "/private/var/ngpu/firmware/sdx55m/sbl1.mbn";
-    case 23u: return "/private/var/ngpu/firmware/sdx55m/aop.mbn";
-    case 25u: return "/private/var/ngpu/firmware/sdx55m/tz.mbn";
-    case 28u: return "/private/var/ngpu/firmware/sdx55m/dsp1.mbn";
-    case 29u: return "/private/var/ngpu/firmware/sdx55m/acdb.mbn";
-    case 30u: return "/private/var/ngpu/firmware/sdx55m/mba.mbn";
-    case 31u: return "/private/var/ngpu/firmware/sdx55m/qdsp6sw.mbn";
-    case 32u: return "/private/var/ngpu/firmware/sdx55m/apps.mbn";
-    case 33u: return "/private/var/ngpu/firmware/sdx55m/hyp.mbn";
-    case 34u: return "/private/var/ngpu/firmware/sdx55m/devcfg.mbn";
-    case 35u: return "/private/var/ngpu/firmware/sdx55m/xbl_cfg.elf";
-    case 36u: return "/private/var/ngpu/firmware/sdx55m/sec.elf";
-    case 37u: return "/private/var/ngpu/firmware/sdx55m/modemr.jsn";
+    case 6u:  return "apps.mbn";
+    case 8u:  return "qdsp6sw.mbn";
+    case 16u: return "efs1.bin";
+    case 17u: return "efs2.bin";
+    case 20u: return "efs3.bin";
+    case 21u: return "sbl1.mbn";
+    case 23u: return "aop.mbn";
+    case 25u: return "tz.mbn";
+    case 29u: return "acdb.mbn";
+    case 33u: return "hyp.mbn";
+    case 34u: return "mdmddr.mbn";
+    case 36u: return "multi_image_qti.mbn";
+    case 37u: return "multi_image.mbn";
+    case 38u: return "xbl_cfg.elf";
+    case 40u: return "apdp.mbn";
+    case 41u: return "devcfg.mbn";
     default:  return nullptr;
     }
+}
+
+static int bb_fat16_load_small_file(const char *name, uint8_t **out_buf, size_t *out_len, size_t max_bytes)
+{
+    if (!name || !out_buf || !out_len || max_bytes == 0u) return SDX55_ERR_PARAM;
+    *out_buf = nullptr;
+    *out_len = 0u;
+    J716fFat16Vol vol = {};
+    uint32_t lun = 0u;
+    if (!bb_mount_modem_fat16(&vol, &lun)) return SDX55_ERR_IO;
+    char p1[96];
+    snprintf(p1, sizeof(p1), "/image/sdx55m/%s", name);
+    J716fFat16File f = {};
+    if (j716f_fat16_find(&vol, p1, &f) != J716F_FAT_OK) {
+        snprintf(p1, sizeof(p1), "/image/%s", name);
+        if (j716f_fat16_find(&vol, p1, &f) != J716F_FAT_OK) return SDX55_ERR_IO;
+    }
+    if (f.size < 4u || f.size > max_bytes) return SDX55_ERR_IO;
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(f.size));
+    if (!buf) return SDX55_ERR_NOMEM;
+    if (j716f_fat16_read(&vol, &f, 0u, buf, f.size) != J716F_FAT_OK ||
+        buf[0] != 0x7Fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
+        IOFreeData(buf, f.size);
+        return SDX55_ERR_IO;
+    }
+    *out_buf = buf;
+    *out_len = f.size;
+    return SDX55_OK;
 }
 
 struct BbSaharaVfsCtx {
@@ -525,11 +578,15 @@ struct BbSaharaVfsCtx {
     uint32_t image_id;
     uint64_t file_size;
     bool open;
+    bool use_fat;
+    uint32_t fat_lun;
+    J716fFat16Vol fat_vol;
+    J716fFat16File fat_file;
 };
 
 static void bb_sahara_vfs_close(BbSaharaVfsCtx *vctx)
 {
-    if (vctx && vctx->open && vctx->vp != NULLVP) {
+    if (vctx && vctx->open && !vctx->use_fat && vctx->vp != NULLVP) {
         (void)vnode_put(vctx->vp);
     }
     if (vctx) {
@@ -537,6 +594,7 @@ static void bb_sahara_vfs_close(BbSaharaVfsCtx *vctx)
         vctx->image_id = 0u;
         vctx->file_size = 0u;
         vctx->open = false;
+        vctx->use_fat = false;
     }
 }
 
@@ -545,46 +603,66 @@ static int bb_sahara_vfs_read(void *ctx, uint32_t image_id, uint64_t offset, voi
     auto *vctx = static_cast<BbSaharaVfsCtx *>(ctx);
     if (!vctx || !buf || len == 0u) return SDX55_ERR_PARAM;
 
-    vfs_context_t vfs = vfs_context_current();
-    if (!vfs) return SDX55_ERR_STATE;
-
     if (!vctx->open || vctx->image_id != image_id) {
         bb_sahara_vfs_close(vctx);
-        const char *path = bb_sahara_image_path(image_id);
-        if (!path) {
+        enuma_baseband_bhi_diag[7] = image_id;
+        const char *name = bb_sahara_image_name(image_id);
+        if (!name) {
             IOLog("enuma bb: sahara unmapped image_id=%u\n", image_id);
             return SDX55_ERR_IO;
         }
+        char vfs_path[96];
+        snprintf(vfs_path, sizeof(vfs_path), "/private/var/ngpu/firmware/sdx55m/%s", name);
+        vfs_context_t vfs = vfs_context_current();
         vnode_t vp = NULLVP;
-        errno_t err = vnode_lookup(path, 0, &vp, vfs);
-        if (err != 0 || vp == NULLVP) {
-            IOLog("enuma bb: sahara missing image_id=%u path=%s err=%d\n", image_id, path, err);
-            return SDX55_ERR_IO;
-        }
-        if (vnode_vtype(vp) != VREG) {
+        if (vfs && vnode_lookup(vfs_path, 0, &vp, vfs) == 0 && vp != NULLVP && vnode_vtype(vp) == VREG) {
+            struct vnode_attr va;
+            VATTR_INIT(&va);
+            VATTR_WANTED(&va, va_data_size);
+            if (vnode_getattr(vp, &va, vfs) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
+                vctx->vp = vp;
+                vctx->image_id = image_id;
+                vctx->file_size = va.va_data_size;
+                vctx->open = true;
+                vctx->use_fat = false;
+            } else {
+                (void)vnode_put(vp);
+            }
+        } else if (vp != NULLVP) {
             (void)vnode_put(vp);
-            return SDX55_ERR_IO;
         }
-        struct vnode_attr va;
-        VATTR_INIT(&va);
-        VATTR_WANTED(&va, va_data_size);
-        err = vnode_getattr(vp, &va, vfs);
-        if (err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size)) {
-            (void)vnode_put(vp);
-            return SDX55_ERR_IO;
+        if (!vctx->open) {
+            if (bb_mount_modem_fat16(&vctx->fat_vol, &vctx->fat_lun)) {
+                char fpath[96];
+                snprintf(fpath, sizeof(fpath), "/image/sdx55m/%s", name);
+                if (j716f_fat16_find(&vctx->fat_vol, fpath, &vctx->fat_file) != J716F_FAT_OK) {
+                    snprintf(fpath, sizeof(fpath), "/image/%s", name);
+                    if (j716f_fat16_find(&vctx->fat_vol, fpath, &vctx->fat_file) != J716F_FAT_OK) {
+                        return SDX55_ERR_IO;
+                    }
+                }
+                vctx->image_id = image_id;
+                vctx->file_size = vctx->fat_file.size;
+                vctx->open = true;
+                vctx->use_fat = true;
+            } else {
+                return SDX55_ERR_IO;
+            }
         }
-        vctx->vp = vp;
-        vctx->image_id = image_id;
-        vctx->file_size = va.va_data_size;
-        vctx->open = true;
-        IOLog("enuma bb: sahara streaming image_id=%u path=%s size=%llu\n",
-              image_id, path, static_cast<unsigned long long>(vctx->file_size));
     }
 
     if (offset > vctx->file_size || static_cast<uint64_t>(len) > vctx->file_size - offset) {
         return SDX55_ERR_PROTO;
     }
 
+    if (vctx->use_fat) {
+        return (j716f_fat16_read(&vctx->fat_vol, &vctx->fat_file, static_cast<uint32_t>(offset),
+                                 static_cast<uint8_t *>(buf), static_cast<uint32_t>(len)) == J716F_FAT_OK)
+                   ? SDX55_OK : SDX55_ERR_IO;
+    }
+
+    vfs_context_t vfs = vfs_context_current();
+    if (!vfs) return SDX55_ERR_STATE;
     size_t done = 0u;
     kauth_cred_t cred = vfs_context_ucred(vfs);
     proc_t proc = vfs_context_proc(vfs);
@@ -628,7 +706,7 @@ static int bb_run_sahara_session(void)
     uint8_t *scratch = static_cast<uint8_t *>(IOMallocData(kBbSaharaScratchSz));
     if (!scratch) return SDX55_ERR_NOMEM;
 
-    BbSaharaVfsCtx vctx = { NULLVP, 0u, 0u, false };
+    BbSaharaVfsCtx vctx = {};
     unsigned idle_ticks = 0u;
     int sahara_rc = SDX55_ERR_TIMEOUT;
     while (idle_ticks < 6000u) { // up to 60s idle timeout
@@ -1040,20 +1118,35 @@ static void baseband_worker(void *, wait_result_t)
         return;
     }
 
+    enuma_baseband_bhi_diag[0] = g_mhi.bhi_base;
     if (g_mhi.exec_env == SDX55_MHI_EE_PBL) {
         uint8_t *sbl_buf = nullptr;
         size_t sbl_len = 0u;
-        rc = bb_vfs_load_small_file("/private/var/ngpu/firmware/sdx55m/sbl1.mbn",
-                                    &sbl_buf, &sbl_len, kBbChunkBytes);
+        int vfs_rc = bb_vfs_load_small_file("/private/var/ngpu/firmware/sdx55m/sbl1.mbn",
+                                            &sbl_buf, &sbl_len, kBbChunkBytes);
+        enuma_baseband_bhi_diag[1] = static_cast<uint32_t>(vfs_rc);
+        int fat_rc = SDX55_OK;
+        if (vfs_rc != SDX55_OK) {
+            fat_rc = bb_fat16_load_small_file("sbl1.mbn", &sbl_buf, &sbl_len, kBbChunkBytes);
+            enuma_baseband_bhi_diag[2] = static_cast<uint32_t>(fat_rc);
+            rc = fat_rc;
+        } else {
+            rc = vfs_rc;
+        }
         if (rc != SDX55_OK) {
             enuma_baseband_diag[1] = static_cast<uint32_t>(rc);
-            IOLog("enuma bb: failed to load /private/var/ngpu/firmware/sdx55m/sbl1.mbn rc=%d\n", rc);
+            IOLog("enuma bb: failed to load sbl1.mbn vfs=%d fat=%d\n", vfs_rc, fat_rc);
             sdx55_mhi_deinit(&g_mhi);
             unmap_all_windows();
             return;
         }
         rc = sdx55_bhi_load_image(&g_mhi, sbl_buf, sbl_len);
         IOFreeData(sbl_buf, sbl_len);
+        enuma_baseband_bhi_diag[3] = g_mhi.last_bhi_status;
+        enuma_baseband_bhi_diag[4] = g_mhi.last_bhi_errcode;
+        if (g_arena.ready) {
+            enuma_baseband_bhi_diag[5] = g_win.smmu[(g_arena.cb_off + 0x58u) / 4u];
+        }
         enuma_baseband_diag[1] = static_cast<uint32_t>(rc);
         enuma_baseband_diag[5] = static_cast<uint32_t>(g_mhi.exec_env);
         if (rc != SDX55_OK) {
@@ -1071,6 +1164,7 @@ static void baseband_worker(void *, wait_result_t)
     if (g_mhi.exec_env == SDX55_MHI_EE_SBL) {
         rc = sdx55_mhi_power_up(&g_mhi);
         enuma_baseband_diag[1] = static_cast<uint32_t>(rc);
+        enuma_baseband_diag[4] = g_mhi.mhi_ver;
         enuma_baseband_diag[5] = static_cast<uint32_t>(g_mhi.exec_env);
         enuma_baseband_diag[6] = static_cast<uint32_t>(g_mhi.mhi_state);
         if (rc != SDX55_OK) {
@@ -1081,6 +1175,13 @@ static void baseband_worker(void *, wait_result_t)
             return;
         }
         rc = bb_run_sahara_session();
+        enuma_baseband_bhi_diag[6] = g_mhi.sahara.images_completed;
+        if (enuma_baseband_bhi_diag[7] == 0u) {
+            enuma_baseband_bhi_diag[7] = (static_cast<uint32_t>(g_mhi.last_cmd_chan) << 24) |
+                                         (static_cast<uint32_t>(g_mhi.last_cmd_cc) << 16) |
+                                         (g_mhi.sahara.hello_done ? 0x100u : 0u) |
+                                         (g_mhi.sahara.req_image_count & 0xFFu);
+        }
         if (rc != SDX55_OK) {
             enuma_baseband_diag[1] = static_cast<uint32_t>(rc);
             sdx55_mhi_deinit(&g_mhi);

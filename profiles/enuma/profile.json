@@ -9,7 +9,7 @@
   "inputs": [
     {
       "path": "board.toml",
-      "sha256": "15e18f8023c60d4f99b62370b9bde6e88e61e4cda3477ae2637e0cdb9b57c1f5",
+      "sha256": "18a11776479bd738e48424516cb48ab817467e7618512ece03bd7d47dd85da09",
       "bytes": 9601
     },
     {
@@ -89,7 +89,7 @@
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "663259c2a05638b6dead7d9e58c5388532e37a68ee71fa3b9f46b7c609db19e0",
+      "sha256": "07dc40fc8d4f9c7db9ca0ca1fc60063af4c549cf3c4d1d9129f31adaaaaa6049",
       "bytes": 193442
     },
     {
@@ -672,7 +672,7 @@
         },
         {
           "path": "package/keystore/NativeKeyStoreEvents.cpp",
-          "sha256": "b721f98cb67ad38610a8246481936fe32ec50dca23b9449672a075f5b1db9de9",
+          "sha256": "e762c5b6f71b3a83661e85b4d5a3318fd81029676b21471a68e2bed840311f0a",
           "kind": "source"
         },
         {
@@ -5815,7 +5815,7 @@
         {
           "path": "profiles/enuma/package.py",
           "kind": "source",
-          "sha256": "9521eb439ceab695f52e0967e00687bf63b9d5cd42df52508f33eed343d6598a"
+          "sha256": "4285b6f53911e7eaa3d3e62ce40bc1447bf79b98992e21f661093877bb721859"
         },
         {
           "path": "scripts/validate_enuma_adt_gate.py",
@@ -5917,7 +5917,7 @@
         {
           "path": "profiles/enuma/package.py",
           "kind": "source",
-          "sha256": "9521eb439ceab695f52e0967e00687bf63b9d5cd42df52508f33eed343d6598a"
+          "sha256": "4285b6f53911e7eaa3d3e62ce40bc1447bf79b98992e21f661093877bb721859"
         }
       ],
       "outputs": [
@@ -5944,7 +5944,7 @@
         {
           "path": "profiles/enuma/package.py",
           "kind": "source",
-          "sha256": "9521eb439ceab695f52e0967e00687bf63b9d5cd42df52508f33eed343d6598a"
+          "sha256": "4285b6f53911e7eaa3d3e62ce40bc1447bf79b98992e21f661093877bb721859"
         },
         {
           "path": "configs/enuma_ufs_boot.toml",

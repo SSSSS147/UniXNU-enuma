@@ -120,6 +120,7 @@ extern "C" int enuma_wifi_ath11k_active(void) __attribute__((weak_import));
 extern "C" void enuma_wifi_stack_snapshot(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_wifi_stack_scan_now(void) __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_baseband_diag[8] __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_baseband_bhi_diag[8] __attribute__((weak_import));
 extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
@@ -3098,6 +3099,15 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                      enuma_baseband_diag[2], enuma_baseband_diag[3], enuma_baseband_diag[4],
                      enuma_baseband_diag[5], enuma_baseband_diag[6], enuma_baseband_diag[7]);
             tx_enqueue_str(c, line);
+            if (&enuma_baseband_bhi_diag) {
+                snprintf(line, sizeof(line),
+                         "BB_BHI off=0x%x vfs=%d fat=%d st=0x%08x err=0x%08x fsr=0x%x simg=%u rid=%u\r\n",
+                         enuma_baseband_bhi_diag[0], static_cast<int32_t>(enuma_baseband_bhi_diag[1]),
+                         static_cast<int32_t>(enuma_baseband_bhi_diag[2]), enuma_baseband_bhi_diag[3],
+                         enuma_baseband_bhi_diag[4], enuma_baseband_bhi_diag[5],
+                         enuma_baseband_bhi_diag[6], enuma_baseband_bhi_diag[7]);
+                tx_enqueue_str(c, line);
+            }
             if (&enuma_baseband_get_probe_line && enuma_baseband_get_probe_line(line, sizeof(line)) > 0) {
                 tx_enqueue_str(c, line);
                 tx_enqueue_str(c, "\r\n");

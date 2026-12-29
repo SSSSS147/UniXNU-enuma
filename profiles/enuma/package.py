@@ -89,6 +89,11 @@ FIG_FLASHLIGHT_TEXT_FIXUPS = (
     "dyld_shared_cache_arm64.13,21ce54,e8d920b000cd46f9a1561594821a40f9,200080521f2003d51f2003d51f2003d5",
     "dyld_shared_cache_arm64.13,21ce64,af941494,1f2003d5",
 )
+# AVFCapture _AVGestaltGetDeviceFeatures (dyld_shared_cache_arm64.11, VA 0x1a3383524, off 0x369f524):
+# hw.model="xiaomi,enuma" misses the 43-entry table and bails out leaving AVGQ empty
+# (isBackCameraSupported=NO -> Camera.app asks for Front -> nil). Patch b 0x1a338464c ->
+# mov x26, #0x180 so unknown models fall back to entry [24] "J120-J121" with zero CMCapture/ISP impact.
+AVGQ_J120_FALLBACK_TEXT_FIXUP = "dyld_shared_cache_arm64.11,369f524,4a040014,1a3080d2"
 # 1600x2560 @2x (800x1280 pt, 1:1 native panel, zero scaling, 6400B exact 256B-aligned pitch).
 KERNEL_ARGS = (
     "-v", "serial=3", "pmgr=2", "native-ufs-root=1", "sheng-pmgr=2",
@@ -253,6 +258,7 @@ def payload_step(out, kernel, audit, random_file, random_sha256, diag_level=2):
                   UIKB_DISABLE_PRO_LAYOUT_TEXT_FIXUP,
                   PUI_LOCATION_AVAIL_TEXT_FIXUP,
                   SB_BYPASS_CLASSIC_MODE_TEXT_FIXUP,
+                  AVGQ_J120_FALLBACK_TEXT_FIXUP,
                   *FIG_FLASHLIGHT_TEXT_FIXUPS):
         if fixup not in text_fixups:
             text_fixups.append(fixup)

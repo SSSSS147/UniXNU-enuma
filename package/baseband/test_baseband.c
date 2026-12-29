@@ -1164,6 +1164,31 @@ static void test_qrtr_confirm_rx_and_resume_tx(void) {
     assert(rd_le32_test(rtx_pkt.payload + 8u) == 0x4001u);
 }
 
+static void test_mhi_pbl_deadbeef_sanitization(void) {
+    struct mock_bhi_phase2b_hw *hw = (struct mock_bhi_phase2b_hw *)calloc(1, sizeof(*hw));
+    assert(hw != NULL);
+    // Simulate SDX55M PBL returning 0xDEADBEEF for uninitialized MHI header registers.
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_VER_OFF) / 4u] = 0xDEADBEEFu;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_BHI_OFFSET_REG) / 4u] = 0xDEADBEEFu;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_BHIE_OFFSET_REG) / 4u] = 0xDEADBEEFu;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_CHDBOFF_OFF) / 4u] = 0xDEADBEEFu;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_ERDBOFF_OFF) / 4u] = 0xDEADBEEFu;
+
+    struct sdx55_mhi_modem dev;
+    hw->dev = &dev;
+    struct sdx55_bus_ops bus = {
+        hw, p2b_bar0_rd32, p2b_bar0_wr32, mock_dma_alloc, mock_dma_free, mock_delay_ms, p2b_dma_sync,
+    };
+    assert(sdx55_mhi_init(&dev, &bus, SDX55_DEFAULT_MHI_BASE) == SDX55_OK);
+    assert(dev.mhi_ver == 0xDEADBEEFu);
+    assert(dev.bhi_base == 0u);
+    assert(dev.bhie_base == 0u);
+    assert(dev.chdb_base == 0x0300u);
+    assert(dev.erdb_base == 0x0500u);
+    sdx55_mhi_deinit(&dev);
+    free(hw);
+}
+
 int main(void) {
     test_smmu_and_pcie2_bringup();
     test_smmu_uefi_cb7_reuse();
@@ -1172,6 +1197,7 @@ int main(void) {
     test_bhi_status_clear_sync_and_ee_poll();
     test_sahara_chunked_read64_and_amss_reentry();
     test_qrtr_confirm_rx_and_resume_tx();
-    printf("test_baseband: all 7 test suites passed\n");
+    test_mhi_pbl_deadbeef_sanitization();
+    printf("test_baseband: all 8 test suites passed\n");
     return 0;
 }

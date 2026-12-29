@@ -5,10 +5,13 @@
 // Preserves 100% of existing deviceKey()/wrapKey()/unwrapKey()/bagUuid() Keychain semantics
 // while wiring EnumaPasscodeCore (soft keybag state machine, 60s backoff cap, sls=7 BioUnlocked,
 // non-destructive enuma-aks-bypass=1 and enuma-passcode-reset=1 escape switches).
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include "EnumaPasscodeCore.h"
+#include "EnumaMiniAcmCore.h"
 
 extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
@@ -19,16 +22,50 @@ extern "C" void native_aks_opened(void);
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 
 namespace {
-constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
+// Exact 21H461 AppleKeyStoreUserClient selector numbers.
+constexpr uint32_t kSelCreateBag = 0x02, kSelSaveBag = 0x03, kSelUnloadBag = 0x04, kSelSetSystem = 0x05, kSelLoadBag = 0x06;
+constexpr uint32_t kSelLockState = 0x07, kSelLockDevice = 0x08, kSelUnlockDevice = 0x09;
+constexpr uint32_t kSelWrapKey = 0x0a, kSelUnwrapKey = 0x0b, kSelUnlockBag = 0x0c, kSelLockBag = 0x0d;
+constexpr uint32_t kSelGetSystem = 0x0e, kSelChangeSecretOpts = 0x0f, kSelDeviceState = 0x11;
+constexpr uint32_t kSelBagUuid = 0x17, kSelSetConfig = 0x1e, kSelGetConfig = 0x1f, kSelLockDevice20 = 0x20;
+constexpr uint32_t kSelExtendedDeviceState = 0x23, kSelGeneration = 0x28, kSelVerifyPassword = 0x2a;
+constexpr uint32_t kSelChangeSecretEpilogue = 0x69, kSelCacheFlow = 160;
+constexpr uint32_t kAksMsgStateChanged = 0xe3ffd00du;
+constexpr uint32_t kAksMsgFirstUnlock  = 0xe3ffd00fu;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;
+constexpr IOReturn kAksBackoff = (IOReturn)0xe00002d8;
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
 
 static struct enuma_keybag_state g_kb = {};
 static uint32_t g_reset_seen = 0u;
+static IOLock *g_aks_lock = nullptr;
+static IOLock *g_acm_lock = nullptr;
+static IOService *g_aks_service = nullptr;
+static IOService *g_acm_service = nullptr;
+static MiniACMState *g_acm_state = nullptr;
+static uint64_t g_acm_rng_ctr = 1u;
+
+static uint64_t monotonicSeconds() {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000000ULL;
+}
+
+static void broadcastAksEvent(uint32_t type) {
+    IOService *svc = g_aks_service;
+    if (svc) {
+        svc->messageClients(type, reinterpret_cast<void *>(static_cast<uintptr_t>(0)));
+    }
+}
+
+static void ensureLocks() {
+    if (!g_acm_lock) g_acm_lock = IOLockAlloc();
+    if (!g_aks_lock) g_aks_lock = IOLockAlloc();
+}
 
 static bool passcodeResetEnabled() {
     unsigned rst = 0;
@@ -152,7 +189,15 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
 IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
     if (args->structureOutputDescriptor) {
         if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
-        args->structureOutputDescriptor->writeBytes(0, data, n);
+        if (n > 0u) {
+            IOReturn prc = args->structureOutputDescriptor->prepare(kIODirectionIn);
+            if (prc == kIOReturnSuccess) {
+                args->structureOutputDescriptor->writeBytes(0, data, n);
+                args->structureOutputDescriptor->complete(kIODirectionIn);
+            } else {
+                args->structureOutputDescriptor->writeBytes(0, data, n);
+            }
+        }
         args->structureOutputDescriptorSize = (uint32_t)n;
         return kIOReturnSuccess;
     }
@@ -231,9 +276,11 @@ extern "C" void enuma_aks_get_diag(uint32_t out[6]) {
 }
 
 extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
+    uint64_t now_s = monotonicSeconds();
+    uint64_t sb = (g_kb.backoff_until_s > now_s) ? (g_kb.backoff_until_s - now_s) : 0u;
     struct Entry { const char *key; uint64_t value; };
-    const Entry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
-                             {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
+    const Entry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", sb}, {"sfa", g_kb.failed_attempts},
+                             {"sgs", 0}, {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
     size_t total = 0;
     for (const Entry &e : entries) total += entrySize(e.key, e.value);
     DerWriter w{out, capacity};
@@ -248,20 +295,272 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
     return w.ok ? w.n : 0;
 }
 
+static bool acmCbHasPasscode(void *) {
+    return g_kb.has_passcode != 0u;
+}
+static bool acmCbVerifyPasscode(void *, const uint8_t *secret, size_t len) {
+    if (!g_kb.has_passcode) return true;
+    if (!secret || len == 0u) return false;
+    return enuma_pkb_unlock(&g_kb, secret, len, monotonicSeconds()) == ENUMA_PKB_OK;
+}
+static void acmCbFillRandom(void *, uint8_t *buf, size_t len) {
+    if (!buf || len == 0u) return;
+    size_t pos = 0u;
+    while (pos < len) {
+        uint64_t t = monotonicSeconds();
+        uint64_t c = g_acm_rng_ctr++;
+        uint8_t dig[32];
+        Sha256 h;
+        h.update(g_kb.device_key_id, sizeof(g_kb.device_key_id));
+        h.update(&t, sizeof(t));
+        h.update(&c, sizeof(c));
+        h.final(dig);
+        for (size_t i = 0u; i < sizeof(dig) && pos < len; ++i) buf[pos++] = dig[i];
+    }
+}
+static void acmCbLogUnknown(void *, uint8_t, uint32_t, size_t) {}
+static bool acmCbCanUseBiometry(void *) { return false; }
+
+static const MiniACMCallbacks kAcmCallbacks = {
+    acmCbHasPasscode,
+    acmCbVerifyPasscode,
+    acmCbFillRandom,
+    acmCbLogUnknown,
+    acmCbCanUseBiometry,
+};
+
+class AppleCredentialManagerUserClient final : public IOUserClient {
+    OSDeclareDefaultStructors(AppleCredentialManagerUserClient)
+public:
+    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+                            OSObject *, void *) override {
+        if (!args) return kAksError;
+        if (selector != 0u) {
+            args->scalarOutputCount = 0;
+            if (args->structureOutput) args->structureOutputSize = 0;
+            return kIOReturnUnsupported;
+        }
+        ensureLocks();
+        ensureKeybagInit();
+
+        constexpr size_t kMaxAcmBuf = 4096u;
+        uint8_t *inBuf = nullptr;
+        bool freeIn = false;
+        size_t inLen = 0u;
+        if (args->structureInput && args->structureInputSize > 0u) {
+            inBuf = const_cast<uint8_t *>(static_cast<const uint8_t *>(args->structureInput));
+            inLen = args->structureInputSize;
+        } else if (args->structureInputDescriptor) {
+            inLen = args->structureInputDescriptor->getLength();
+            if (inLen > 0u && inLen <= kMaxAcmBuf) {
+                inBuf = static_cast<uint8_t *>(IOMallocData(inLen));
+                if (!inBuf) return kIOReturnNoMemory;
+                freeIn = true;
+                IOReturn prc = args->structureInputDescriptor->prepare(kIODirectionOut);
+                if (prc == kIOReturnSuccess) {
+                    args->structureInputDescriptor->readBytes(0, inBuf, inLen);
+                    args->structureInputDescriptor->complete(kIODirectionOut);
+                } else {
+                    args->structureInputDescriptor->readBytes(0, inBuf, inLen);
+                }
+            }
+        }
+        if (!inBuf || inLen < 8u || inLen > kMaxAcmBuf) {
+            if (freeIn && inBuf) IOFreeData(inBuf, inLen);
+            args->scalarOutputCount = 0;
+            if (args->structureOutput) args->structureOutputSize = 0;
+            return (IOReturn)kACMStatusInvalidParam;
+        }
+
+        size_t outCap = 0u;
+        if (args->structureOutputDescriptor) outCap = args->structureOutputDescriptor->getLength();
+        else if (args->structureOutput) outCap = args->structureOutputSize;
+        if (outCap > kMaxAcmBuf) outCap = kMaxAcmBuf;
+
+        uint8_t *outBuf = (outCap > 0u) ? static_cast<uint8_t *>(IOMallocData(outCap)) : nullptr;
+        if (outCap > 0u && !outBuf) {
+            if (freeIn) IOFreeData(inBuf, inLen);
+            return kIOReturnNoMemory;
+        }
+        size_t outLen = outCap;
+
+        // Lock order invariant: g_acm_lock -> g_aks_lock.
+        if (g_acm_lock) IOLockLock(g_acm_lock);
+        if (!g_acm_state) {
+            g_acm_state = static_cast<MiniACMState *>(IOMallocData(sizeof(MiniACMState)));
+            if (g_acm_state) mini_acm_init(g_acm_state);
+        }
+        if (g_aks_lock) IOLockLock(g_aks_lock);
+        int32_t rc = g_acm_state
+            ? mini_acm_dispatch(g_acm_state, &kAcmCallbacks, nullptr, inBuf, inLen, outBuf, &outLen)
+            : kACMStatusNoMem;
+        if (g_aks_lock) IOLockUnlock(g_aks_lock);
+        if (g_acm_lock) IOLockUnlock(g_acm_lock);
+
+        if (freeIn) IOFreeData(inBuf, inLen);
+        args->scalarOutputCount = 0;
+        IOReturn ret = kIOReturnSuccess;
+        if (rc == kACMStatusSuccess) {
+            if (outLen > 0u && outBuf) {
+                ret = writeOutput(args, outBuf, outLen);
+            } else {
+                if (args->structureOutputDescriptor) args->structureOutputDescriptorSize = 0;
+                if (args->structureOutput) args->structureOutputSize = 0;
+            }
+        } else {
+            if (args->structureOutputDescriptor) args->structureOutputDescriptorSize = 0;
+            if (args->structureOutput) args->structureOutputSize = 0;
+            ret = (IOReturn)rc;
+        }
+        if (outBuf) IOFreeData(outBuf, outCap);
+        return ret;
+    }
+};
+OSDefineMetaClassAndStructors(AppleCredentialManagerUserClient, IOUserClient)
+
+class AppleCredentialManager final : public IOService {
+    OSDeclareDefaultStructors(AppleCredentialManager)
+    IOReturn open(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out) {
+        if (out) *out = nullptr;
+        if (!out) return kIOReturnBadArgument;
+        AppleCredentialManagerUserClient *client = new AppleCredentialManagerUserClient;
+        if (!client) return kIOReturnNoMemory;
+        if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
+            client->release();
+            return kIOReturnError;
+        }
+        if (!client->start(this)) {
+            client->detach(this);
+            client->release();
+            return kIOReturnError;
+        }
+        *out = client;
+        return kIOReturnSuccess;
+    }
+public:
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        setName("AppleCredentialManager");
+        setProperty("IOClass", "AppleCredentialManager");
+        g_acm_service = this;
+        registerService();
+        return true;
+    }
+    void stop(IOService *provider) override {
+        if (g_acm_service == this) g_acm_service = nullptr;
+        IOService::stop(provider);
+    }
+    IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override {
+        return open(t, s, type, p, out);
+    }
+    IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override {
+        return open(t, s, type, nullptr, out);
+    }
+};
+OSDefineMetaClassAndStructors(AppleCredentialManager, IOService)
+
 class AppleKeyStoreUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
 public:
     IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                             OSObject *, void *) override {
+        ensureLocks();
         ensureKeybagInit();
         IOReturn rc = kAksUnsupported;
+        bool emitState = false;
+        bool emitFirst = false;
         if (!args) rc = kAksError;
         else switch (selector) {
-        case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:
+        case 0: case kSelUnloadBag: case kSelSetSystem: case 26: case 27: case kSelSetConfig: case kSelGetConfig: case 55: case 101: case 102: case kSelCacheFlow:
             args->scalarOutputCount = 0;
             rc = kIOReturnSuccess;
             break;
+        case kSelCreateBag:
+        case kSelSaveBag: {
+            if (args->structureOutput || args->structureOutputDescriptor) {
+                uint8_t wire[ENUMA_PKB_WIRE_SIZE];
+                size_t wlen = 0u;
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                int prc = enuma_pkb_serialize(&g_kb, wire, sizeof(wire), &wlen);
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                rc = (prc == ENUMA_PKB_OK) ? writeOutput(args, wire, wlen) : kAksError;
+            } else {
+                args->scalarOutputCount = 0;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        }
+        case kSelLoadBag: {
+            if (args->structureInput && args->structureInputSize >= ENUMA_PKB_WIRE_SIZE) {
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                if (!passcodeResetEnabled() && !native_aks_bypass_enabled()) {
+                    int drc = enuma_pkb_deserialize(&g_kb, static_cast<const uint8_t *>(args->structureInput),
+                                                    args->structureInputSize, 0);
+                    rc = (drc == ENUMA_PKB_OK) ? kIOReturnSuccess : kAksError;
+                    if (rc == kIOReturnSuccess) emitState = true;
+                } else {
+                    rc = kIOReturnSuccess;
+                }
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+            } else {
+                args->scalarOutputCount = 0;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        }
+        case kSelChangeSecretOpts:
+        case kSelChangeSecretEpilogue: {
+            if (args->structureInput && args->structureInputSize > 0u) {
+                const uint8_t *pw = static_cast<const uint8_t *>(args->structureInput);
+                const size_t pwLen = args->structureInputSize;
+                uint64_t now_s = monotonicSeconds();
+                uint8_t salt[ENUMA_PKB_SALT_LEN];
+                for (size_t i = 0; i < ENUMA_PKB_SALT_LEN; ++i) salt[i] = (uint8_t)(g_kb.device_key_id[i & 7] ^ (uint8_t)(i * 17u + 0x5Au));
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                int prc = enuma_pkb_set_passcode(&g_kb, nullptr, 0u, pw, pwLen, salt, now_s);
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                     (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+                if (rc == kIOReturnSuccess) emitState = true;
+            } else {
+                args->scalarOutputCount = 0;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        }
+        case kSelLockDevice:
+        case kSelLockDevice20:
+        case kSelLockBag: {
+            if (g_aks_lock) IOLockLock(g_aks_lock);
+            (void)enuma_pkb_lock(&g_kb);
+            if (g_aks_lock) IOLockUnlock(g_aks_lock);
+            args->scalarOutputCount = 0;
+            emitState = true;
+            rc = kIOReturnSuccess;
+            break;
+        }
+        case kSelUnlockDevice:
+        case kSelUnlockBag:
+        case kSelVerifyPassword: {
+            if (args->structureInput && args->structureInputSize > 0u) {
+                const uint8_t *pw = static_cast<const uint8_t *>(args->structureInput);
+                uint64_t now_s = monotonicSeconds();
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                uint32_t hadFirst = g_kb.first_unlock_fired;
+                int prc = enuma_pkb_unlock(&g_kb, pw, args->structureInputSize, now_s);
+                if (prc == ENUMA_PKB_OK && !hadFirst && g_kb.first_unlock_fired) emitFirst = true;
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                     (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+                if (rc == kIOReturnSuccess) emitState = true;
+            } else {
+                args->scalarOutputCount = 0;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        }
         case kSelGetSystem:
             if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }
             args->scalarOutput[0] = kSystemHandle;
@@ -293,6 +592,8 @@ public:
         default: break;
         }
         native_aks_call(selector, (int32_t)rc);
+        if (emitState) broadcastAksEvent(kAksMsgStateChanged);
+        if (emitFirst) broadcastAksEvent(kAksMsgFirstUnlock);
         return rc;
     }
 };
@@ -309,6 +610,7 @@ class AppleKeyStore final : public IOService {
             client->release(); return kIOReturnError;
         }
         if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+        ensureLocks();
         ensureKeybagInit();
         native_aks_opened();
         *out = client;
@@ -317,15 +619,34 @@ class AppleKeyStore final : public IOService {
 public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
+        ensureLocks();
         ensureKeybagInit();
+        g_aks_service = this;
         setName("Native keystore state service");
         if (!setProperty("NativeKeyStoreEvents", true) ||
             !setProperty("KeyOperationsAvailable", true)) {
+            g_aks_service = nullptr;
             IOService::stop(provider);
             return false;
         }
+        // Publish sibling AppleCredentialManager (MiniACM) in the same TU so __DATA,__mod_init_func stays 8B.
+        if (!g_acm_service) {
+            AppleCredentialManager *acm = new AppleCredentialManager;
+            if (acm) {
+                if (acm->init() && acm->attach(provider) && acm->start(provider)) {
+                    // retained by registry
+                } else {
+                    acm->detach(provider);
+                    acm->release();
+                }
+            }
+        }
         registerService();
         return true;
+    }
+    void stop(IOService *provider) override {
+        if (g_aks_service == this) g_aks_service = nullptr;
+        IOService::stop(provider);
     }
     IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override {
         return open(t, s, type, p, out);

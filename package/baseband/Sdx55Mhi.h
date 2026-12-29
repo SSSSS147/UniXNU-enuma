@@ -331,6 +331,8 @@ typedef int (*sdx55_sahara_read_fn)(void *ctx, uint32_t image_id, uint64_t offse
 typedef int (*sdx55_sahara_send_fn)(void *ctx, const void *buf, size_t len);
 typedef int (*sdx55_qmap_ip_fn)(void *ctx, uint32_t mux_id, const uint8_t *ip_pkt, uint32_t ip_len, uint32_t ip_version);
 
+#define SDX55_MHI_CTRL_RING_POOL_BYTES  65536u
+
 struct sdx55_mhi_modem {
     const struct sdx55_bus_ops *ops;
     uint32_t mhi_base;
@@ -346,6 +348,8 @@ struct sdx55_mhi_modem {
     struct sdx55_dma_buf chan_ctxt_buf;
     struct sdx55_dma_buf ev_ctxt_buf;
     struct sdx55_dma_buf cmd_ctxt_buf;
+    struct sdx55_dma_buf ctrl_ring_pool;
+    size_t ctrl_ring_pool_off;
     struct sdx55_mhi_ring cmd_ring;
     struct sdx55_mhi_ring ev_rings[SDX55_MHI_NUM_EVENT_RINGS];
     struct sdx55_mhi_ring chan_rings[SDX55_MHI_MAX_CHANNELS];

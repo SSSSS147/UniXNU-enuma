@@ -111,6 +111,7 @@ root_match_volume_uuid = "9071148B-B025-402D-AD7A-48464D8B5FFF"
 
 [adt.defaults.u32]
 sleep-disabled = 1
+no-effaceable-storage = 1
 
 [firmware]
 config = "enuma"

@@ -93,23 +93,31 @@ static BOOL open_camera_service(void)
     return YES;
 }
 
-typedef struct { uint32_t width, height; } EnumaOutFmt;
-static const EnumaOutFmt kOutFmts[2] = { { 1280u, 720u }, { 1640u, 1232u } };
+typedef struct { uint32_t width, height; OSType pixfmt; } EnumaOutFmt;
+static const EnumaOutFmt kOutFmts[2] = {
+    { 1280u,  720u, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange }, /* 0: '420f' */
+    { 1640u, 1232u, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange }, /* 1: '420f' */
+};
+
+static pthread_mutex_t gHwLock = PTHREAD_MUTEX_INITIALIZER;
+static BOOL gHwStreaming = NO;
 
 @interface EnumaStreamSource : NSObject <CMIOExtensionStreamSource>
 @property(nonatomic, strong) CMIOExtensionStream *stream;
 @property(atomic, strong) NSArray<CMIOExtensionStreamFormat *> *formats;
 @property(nonatomic) NSUInteger activeFormatIndex;
+@property(nonatomic) uint32_t cameraSlot; /* 0=Front OV8856, 1=Back OV50C40 */
 @end
 
 @interface EnumaDeviceSource : NSObject <CMIOExtensionDeviceSource>
 @property(nonatomic, strong) CMIOExtensionDevice *device;
 @property(nonatomic, strong) EnumaStreamSource *streamSource;
+@property(nonatomic, copy) NSString *modelName;
 @end
 
 @interface EnumaProviderSource : NSObject <CMIOExtensionProviderSource>
 @property(nonatomic, strong) CMIOExtensionProvider *provider;
-@property(nonatomic, strong) EnumaDeviceSource *deviceSource;
+@property(nonatomic, strong) NSArray<EnumaDeviceSource *> *deviceSources;
 @end
 
 static void *cam_capture_thread(void *arg);
@@ -160,7 +168,7 @@ static void *cam_capture_thread(void *arg);
     if (_pool) { CVPixelBufferPoolRelease(_pool); _pool = NULL; }
     if (_fd) { CFRelease(_fd); _fd = NULL; }
     NSDictionary *attrs = @{
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferPixelFormatTypeKey: @(fmt.pixfmt),
         (id)kCVPixelBufferWidthKey: @(fmt.width),
         (id)kCVPixelBufferHeightKey: @(fmt.height),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -172,18 +180,29 @@ static void *cam_capture_thread(void *arg);
         mark_fail(0x21u, cr);
         return NO;
     }
+    pthread_mutex_lock(&gHwLock);
+    if (gHwStreaming) {
+        (void)IOConnectCallScalarMethod(gConn, EnumaCameraStop, NULL, 0, NULL, NULL);
+        gHwStreaming = NO;
+    }
     kern_return_t kr = IOConnectCallScalarMethod(gConn, EnumaCameraStart, NULL, 0, NULL, NULL);
     if (kr != KERN_SUCCESS) {
+        pthread_mutex_unlock(&gHwLock);
         mark_fail(0x22u, kr);
         if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:kr userInfo:nil];
         return NO;
     }
+    gHwStreaming = YES;
     _running = YES;
     if (pthread_create(&_thread, NULL, cam_capture_thread, (__bridge void *)self) != 0) {
         _running = NO;
+        gHwStreaming = NO;
+        (void)IOConnectCallScalarMethod(gConn, EnumaCameraStop, NULL, 0, NULL, NULL);
+        pthread_mutex_unlock(&gHwLock);
         mark_fail(0x23u, -2);
         return NO;
     }
+    pthread_mutex_unlock(&gHwLock);
     return YES;
 }
 
@@ -192,9 +211,12 @@ static void *cam_capture_thread(void *arg);
         _running = NO;
         pthread_join(_thread, NULL);
     }
-    if (gConn) {
+    pthread_mutex_lock(&gHwLock);
+    if (gConn && gHwStreaming) {
         (void)IOConnectCallScalarMethod(gConn, EnumaCameraStop, NULL, 0, NULL, NULL);
+        gHwStreaming = NO;
     }
+    pthread_mutex_unlock(&gHwLock);
     mark_stage(0x100u);
     return YES;
 }
@@ -303,7 +325,7 @@ static void *cam_capture_thread(void *arg)
         p.transportType = @(0x75736220); /* 'usb ' */
     }
     if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) {
-        p.model = @"enuma Front Camera";
+        p.model = self.modelName ?: @"enuma Camera";
     }
     return p;
 }
@@ -342,7 +364,7 @@ static void *cam_capture_thread(void *arg)
 static CMIOExtensionStreamFormat *make_format(EnumaOutFmt f)
 {
     CMVideoFormatDescriptionRef fd = NULL;
-    CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CMVideoFormatDescriptionCreate(kCFAllocatorDefault, f.pixfmt,
                                    (int32_t)f.width, (int32_t)f.height, NULL, &fd);
     CMIOExtensionStreamFormat *fmt = [[CMIOExtensionStreamFormat alloc] initWithFormatDescription:fd
                                                                                  maxFrameDuration:CMTimeMake(1, 5)
@@ -350,6 +372,45 @@ static CMIOExtensionStreamFormat *make_format(EnumaOutFmt f)
                                                                               validFrameDurations:nil];
     CFRelease(fd);
     return fmt;
+}
+
+static EnumaDeviceSource *make_camera_device(NSString *devUUID,
+                                             NSString *strUUID,
+                                             NSString *legacyID,
+                                             NSString *name,
+                                             NSString *streamName,
+                                             uint32_t cameraSlot,
+                                             NSError **errOut)
+{
+    NSUUID *devID = [[NSUUID alloc] initWithUUIDString:devUUID];
+    EnumaDeviceSource *ds = [[EnumaDeviceSource alloc] init];
+    ds.modelName = name;
+    CMIOExtensionDevice *device = [[CMIOExtensionDevice alloc] initWithLocalizedName:name
+                                                                              deviceID:devID
+                                                                        legacyDeviceID:legacyID
+                                                                                source:ds];
+    ds.device = device;
+
+    NSUUID *strID = [[NSUUID alloc] initWithUUIDString:strUUID];
+    EnumaStreamSource *ss = [[EnumaStreamSource alloc] init];
+    ss.cameraSlot = cameraSlot;
+    ss.formats = @[
+        make_format(kOutFmts[0]),
+        make_format(kOutFmts[1]),
+    ];
+    ss.activeFormatIndex = 0u;
+    CMIOExtensionStream *stream = [[CMIOExtensionStream alloc] initWithLocalizedName:streamName
+                                                                              streamID:strID
+                                                                             direction:CMIOExtensionStreamDirectionSource
+                                                                             clockType:CMIOExtensionStreamClockTypeHostTime
+                                                                                source:ss];
+    ss.stream = stream;
+    ds.streamSource = ss;
+
+    if (![device addStream:stream error:errOut]) {
+        return nil;
+    }
+    return ds;
 }
 
 int main(int argc, char **argv)
@@ -363,34 +424,35 @@ int main(int argc, char **argv)
         CMIOExtensionProvider *provider = [[CMIOExtensionProvider alloc] initWithSource:ps clientQueue:q];
         ps.provider = provider;
 
-        NSUUID *devID = [[NSUUID alloc] initWithUUIDString:@"E0A10001-5A20-4C45-9D11-000000008856"];
-        EnumaDeviceSource *ds = [[EnumaDeviceSource alloc] init];
-        CMIOExtensionDevice *device = [[CMIOExtensionDevice alloc] initWithLocalizedName:@"enuma Front Camera"
-                                                                                  deviceID:devID
-                                                                                legacyDeviceID:@"enuma-front-ov8856"
-                                                                                    source:ds];
-        ds.device = device;
-        ps.deviceSource = ds;
-
-        NSUUID *strID = [[NSUUID alloc] initWithUUIDString:@"E0A10002-5A20-4C45-9D11-000000008856"];
-        EnumaStreamSource *ss = [[EnumaStreamSource alloc] init];
-        ss.formats = @[ make_format(kOutFmts[0]), make_format(kOutFmts[1]) ];
-        ss.activeFormatIndex = 0u;
-        CMIOExtensionStream *stream = [[CMIOExtensionStream alloc] initWithLocalizedName:@"enuma Front Video"
-                                                                                  streamID:strID
-                                                                                 direction:CMIOExtensionStreamDirectionSource
-                                                                                 clockType:CMIOExtensionStreamClockTypeHostTime
-                                                                                    source:ss];
-        ss.stream = stream;
-        ds.streamSource = ss;
-
         NSError *err = nil;
-        if (![device addStream:stream error:&err]) {
+        EnumaDeviceSource *backDS = make_camera_device(@"E0A10001-5A20-4C45-9D11-0000000050C4",
+                                                       @"E0A10002-5A20-4C45-9D11-0000000050C4",
+                                                       @"enuma-back-ov50c40",
+                                                       @"enuma Back Camera",
+                                                       @"enuma Back Video",
+                                                       1u, &err);
+        if (!backDS) {
             mark_fail(0x04u, (int)(err ? err.code : -1));
             return 1;
         }
-        if (![provider addDevice:device error:&err]) {
+        EnumaDeviceSource *frontDS = make_camera_device(@"E0A10001-5A20-4C45-9D11-000000008856",
+                                                        @"E0A10002-5A20-4C45-9D11-000000008856",
+                                                        @"enuma-front-ov8856",
+                                                        @"enuma Front Camera",
+                                                        @"enuma Front Video",
+                                                        0u, &err);
+        if (!frontDS) {
+            mark_fail(0x04u, (int)(err ? err.code : -3));
+            return 1;
+        }
+        ps.deviceSources = @[ backDS, frontDS ];
+
+        if (![provider addDevice:backDS.device error:&err]) {
             mark_fail(0x05u, (int)(err ? err.code : -2));
+            return 1;
+        }
+        if (![provider addDevice:frontDS.device error:&err]) {
+            mark_fail(0x05u, (int)(err ? err.code : -4));
             return 1;
         }
         mark_stage(0x08u);
