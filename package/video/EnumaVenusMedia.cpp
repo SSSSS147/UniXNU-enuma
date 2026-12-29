@@ -485,11 +485,16 @@ static void finish_capture_reconf_locked(MediaSession *s)
     uint32_t opb_sz = s->opb_req_size > s->cap_sizeimage ? s->opb_req_size : s->cap_sizeimage;
     opb_sz = align_up(opb_sz, 4096u);
 
+    const uint32_t opb_cnt = (actual_opb < s->opb_req_count) ? s->opb_req_count : actual_opb;
+    if (enuma_venus_encode_set_frame_size(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_OUTPUT, s->width, s->height, &plen) == 0)
+        (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
+    if (enuma_venus_encode_set_frame_size(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_OUTPUT2, s->width, s->height, &plen) == 0)
+        (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
     if (enuma_venus_encode_set_buf_count(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_INPUT, s->in_count, &plen) == 0)
         (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
     if (enuma_venus_encode_set_buf_count(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_OUTPUT, dpb_slots, &plen) == 0)
         (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
-    if (enuma_venus_encode_set_buf_count(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_OUTPUT2, actual_opb, &plen) == 0)
+    if (enuma_venus_encode_set_buf_count(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_OUTPUT2, opb_cnt, &plen) == 0)
         (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
     if (enuma_venus_encode_set_buf_size(pkt, sizeof(pkt), s->id, ENUMA_HFI_BUFFER_OUTPUT, dpb_sz, &plen) == 0)
         (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
@@ -602,6 +607,21 @@ static void rx_dispatcher_thread(void *, wait_result_t)
             IOLockLock(g_media_lock);
             sink = g_sink;
             ctx = g_sink_ctx;
+            if (mt == ENUMA_HFI_MSG_EVENT_NOTIFY && rlen >= 16u && le32(rx + 12u) == 1u) {
+                uint32_t err_code = (rlen >= 20u) ? le32(rx + 16u) : 1u;
+                enuma_venus_media_diag[9] = err_code;
+                for (unsigned i = 0u; i < kMaxSessions; ++i) {
+                    MediaSession &sess = g_sessions[i];
+                    if (!sess.used) continue;
+                    sess.wait_err = err_code;
+                    sess.wait_done = true;
+                    IOLockWakeup(g_media_lock, &sess.wait_done, false);
+                    push_evt(batch, bcnt, MediaEvtError, sess.id, 0u);
+                }
+                IOLockUnlock(g_media_lock);
+                deliver_events(batch, bcnt, sink, ctx);
+                continue;
+            }
             MediaSession *s = find_session_locked(sid);
             if (!s) {
                 IOLockUnlock(g_media_lock);

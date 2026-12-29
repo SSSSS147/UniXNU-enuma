@@ -1969,8 +1969,8 @@ void gpu_stage1_thread(void *, wait_result_t) {
                                     __atomic_load_n(&enuma_gpu_disp_wait_ns, __ATOMIC_ACQUIRE);
                                 const bool disp_wait_boost =
                                     gpu_thermal_boost_ok && (disp_wait_until_ns != 0ULL) && (cur_ns < disp_wait_until_ns);
-                                if (boot_boost_active || miss_boost_active || disp_wait_boost ||
-                                    busy_permille >= 50u || inflight > 0u || flip_active) {
+                                if (boot_boost_active || touch_boost_active || miss_boost_active ||
+                                    disp_wait_boost || busy_permille >= 50u) {
                                     last_active_ns = cur_ns;
                                 }
                                 const bool active_window =
@@ -1980,7 +1980,7 @@ void gpu_stage1_thread(void *, wait_result_t) {
                                     ? dcvs_active_min : dcvs_min;
 
                                 // Idle -> active immediate wake boost (180ms @ lvl 7) to avoid cold-start ramp.
-                                if (was_idle && (busy_permille >= 50u || inflight > 0u) && gpu_thermal_boost_ok) {
+                                if (was_idle && busy_permille >= 120u && gpu_thermal_boost_ok) {
                                     wake_boost_until_ns = cur_ns + 180ULL * 1000000ULL;
                                 }
                                 was_idle = (busy_permille < 20u && inflight == 0u);
@@ -1997,7 +1997,8 @@ void gpu_stage1_thread(void *, wait_result_t) {
                                     target_perf = dcvs_min;
                                     low_ns = 0ULL;
                                 } else if (boot_boost_active || touch_boost_active || miss_boost_active ||
-                                    disp_wait_boost || wake_boost_active || busy_permille >= 300u || inflight > 0u) {
+                                    disp_wait_boost || wake_boost_active || busy_permille >= 300u ||
+                                    (inflight > 0u && (touch_boost_active || busy_permille >= 150u))) {
                                     target_perf = 7u;
                                     low_ns = 0ULL;
                                 } else if (busy_permille >= 220u && cur_perf < 7u) {

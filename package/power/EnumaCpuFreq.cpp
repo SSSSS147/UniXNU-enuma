@@ -118,7 +118,7 @@ extern "C" volatile uint64_t enuma_last_frame_miss_ns __attribute__((weak_import
 extern "C" volatile uint64_t enuma_wifi_last_io_ns __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ufs_gate_diag[6] __attribute__((weak_import));
 extern "C" volatile uint64_t native_data_io_reads __attribute__((weak_import));
-extern "C" volatile uint64_t native_ufs_async_reads __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_async_reads __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_bl_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_venus_media_diag[14] __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -475,10 +475,11 @@ static void cpufreq_worker(void *, wait_result_t)
         const bool miss_boost = wi_boost ||
                                 (thermal_boost_ok && ui_ready && (last_miss_ns != 0ULL) &&
                                 (now_ns <= last_miss_ns || (now_ns - last_miss_ns) <= frame_miss_boost_ns));
-        const uint64_t cur_ufs_reads = ((&native_data_io_reads)
-            ? __atomic_load_n(&native_data_io_reads, __ATOMIC_RELAXED) : 0ULL) +
-            ((&native_ufs_async_reads)
-            ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0ULL);
+        const uint64_t cur_data_reads = (&native_data_io_reads)
+            ? __atomic_load_n(&native_data_io_reads, __ATOMIC_RELAXED) : 0ULL;
+        const uint32_t cur_async_reads = (&native_ufs_async_reads)
+            ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0u;
+        const uint64_t cur_ufs_reads = cur_data_reads + (uint64_t)cur_async_reads;
         const uint64_t ufs_read_delta = cur_ufs_reads - prev_ufs_reads;
         prev_ufs_reads = cur_ufs_reads;
         const bool recent_touch_3s = (last_touch_ns != 0ULL) &&

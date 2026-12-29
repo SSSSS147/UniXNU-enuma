@@ -889,7 +889,8 @@ bool setUpCapture(Session *s) {
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
     if (r || !request[0]) { failed(51, r); return false; }
     // Only CaptureInFlight of them used: cap to 8 for >1080p (4K) to stay within memory & IOVA pool.
-    const unsigned capLimit = (s->width > 1920u || s->height > 1080u) ? CaptureInFlight4K : CaptureInFlight;
+    const unsigned capLimit = (static_cast<uint64_t>(s->width) * s->height > 1920ULL * 1080ULL)
+                                  ? CaptureInFlight4K : CaptureInFlight;
     s->captureCount = request[0] < capLimit ? request[0] : capLimit;
     const bool direct = setUpDirect(s);
     for (unsigned i = 0; i < s->captureCount; ++i) {

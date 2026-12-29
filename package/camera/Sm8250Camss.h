@@ -230,7 +230,7 @@ int sm8250_csiphy_deinit(struct sm8250_csiphy *phy);
 // 3. SM8250 CSID-lite 480 + IFE-lite 480 RDI RAW10 4-Frame Ring Buffer
 // ============================================================================
 #define SM8250_CAMSS_RING_FRAMES        4u
-#define SM8250_CAMSS_DMA_ALIGN          64u
+#define SM8250_CAMSS_DMA_ALIGN          16u
 #define MIPI_CSI2_DT_RAW10              0x2Bu
 
 // CSID-lite 480 registers (base 0x0ACD9200; verified against cam_ife_csid_lite480.h & T970Camera.cpp).

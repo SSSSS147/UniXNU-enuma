@@ -824,10 +824,10 @@ static void test_phase3_ring_and_demosaic(void) {
                                    y_buf, 16u, uv_buf, 16u, 8u, 8u, &tone) == 0);
     assert(y_buf[0] == 16u);
 
-    // 4. Regression (#22): real OV8856 1640x1232 RAW10 stride must equal sm8250_raw10_stride_bytes(1640)=2112
+    // 4. Regression (#22): real OV8856 1640x1232 RAW10 stride must equal sm8250_raw10_stride_bytes(1640)=2064
     const uint32_t hw_stride = sm8250_raw10_stride_bytes(ENUMA_CAMERA_FRONT_WIDTH);
     assert(hw_stride == ENUMA_CAMERA_FRONT_STRIDE);
-    assert(hw_stride == 2112u);
+    assert(hw_stride == 2064u);
     uint8_t *full_raw = (uint8_t *)calloc((size_t)ENUMA_CAMERA_FRONT_HEIGHT, hw_stride);
     uint8_t *out_y = (uint8_t *)calloc(1280u * 720u, 1u);
     uint8_t *out_uv = (uint8_t *)calloc(1280u * 360u, 1u);

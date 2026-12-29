@@ -26,7 +26,7 @@ static io_connect_t gConn = 0;
 static EnumaCameraControl *gCtl = NULL;
 static const uint8_t *gFrames = NULL;
 static uint64_t gFrameBytes = 0u;
-static uint32_t gBayerOrder = ENUMA_CAM_BAYER_GRBG;
+static uint32_t gBayerOrder = ENUMA_CAM_BAYER_BGGR;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void report_slot(uint32_t slot, uint32_t val)
@@ -74,7 +74,7 @@ static BOOL open_camera_service(void)
                                   kIOMapAnywhere | kIOMapReadOnly | kIOMapWriteCombineCache);
     }
     EnumaCameraControl *ctl = (EnumaCameraControl *)(uintptr_t)ctl_va;
-    if (kr != KERN_SUCCESS || !ctl ||
+    if (kr != KERN_SUCCESS || !ctl || ctl_sz < sizeof(EnumaCameraControl) ||
         ctl->magic != ENUMA_CAMERA_MAGIC ||
         ctl->version != ENUMA_CAMERA_VERSION) {
         mark_fail(0x03u, kr ? kr : -1);
@@ -186,7 +186,8 @@ static void *cam_capture_thread(void *arg);
         (void)IOConnectCallScalarMethod(gConn, EnumaCameraStop, NULL, 0, NULL, NULL);
         gHwStreaming = NO;
     }
-    kern_return_t kr = IOConnectCallScalarMethod(gConn, EnumaCameraStart, NULL, 0, NULL, NULL);
+    const uint64_t slotArg = (self.cameraSlot <= 1u) ? self.cameraSlot : 0u;
+    kern_return_t kr = IOConnectCallScalarMethod(gConn, EnumaCameraStart, &slotArg, 1, NULL, NULL);
     if (kr != KERN_SUCCESS) {
         pthread_mutex_unlock(&gHwLock);
         mark_fail(0x22u, kr);
@@ -267,11 +268,24 @@ static void *cam_capture_thread(void *arg);
         }
         const uint32_t ow = (uint32_t)CVPixelBufferGetWidth(pb);
         const uint32_t oh = (uint32_t)CVPixelBufferGetHeight(pb);
-        CVPixelBufferLockBaseAddress(pb, 0);
+        CVReturn lcr = CVPixelBufferLockBaseAddress(pb, 0);
+        if (lcr != kCVReturnSuccess) {
+            CVPixelBufferRelease(pb);
+            k->reading = ENUMA_CAMERA_NONE;
+            mark_fail(0x45u, lcr);
+            continue;
+        }
         uint8_t *yp = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
         uint8_t *cp = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
         const uint32_t ys = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
         const uint32_t cs = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+        if (!yp || !cp) {
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+            CVPixelBufferRelease(pb);
+            k->reading = ENUMA_CAMERA_NONE;
+            mark_fail(0x46u, -6);
+            continue;
+        }
         int rc = enuma_cam_raw10_to_nv12(gFrames + k->buffer_offset[idx], stride, sw, sh,
                                          gBayerOrder, yp, ys, cp, cs, ow, oh, &tone);
         CVPixelBufferUnlockBaseAddress(pb, 0);

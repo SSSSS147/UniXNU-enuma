@@ -593,15 +593,22 @@ struct CamSmmuState {
 
 static int cam_smmu_route_ife(CamSmmuState &s)
 {
-    // Read-only discovery: NEVER write HYP-protected apps-smmu GR0/GR1 from XNU EL1 on SM8250.
-    // All 4 CAMSS IFE-lite SIDs (0x800, 0x801, 0x840, 0x841) must be pre-routed by UEFI ArmSmmuDetachLib.
+    // Read-only discovery first: if UEFI ArmSmmuDetachLib already routed all 4 CAMSS
+    // IFE-lite SIDs (0x800, 0x801, 0x840, 0x841) to pass-through CB(s), do ZERO writes.
+    // Controlled fallback: if UEFI missed any SID, NEVER write HYP-locked GR1 and NEVER
+    // touch active CB4/6/7/8; reuse an existing SCTLR.M=0 pass-through CB and write only
+    // the missing SIDs into free GR0 SMR/S2CR slots (cleaned up on unroute).
     s = {};
-    for (unsigned i = 0u; i < 4u; ++i) s.slots[i] = 0xFFFFu;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        s.slots[i] = 0xFFFFu;
+        s.old_s2cr[i] = 0u;
+    }
     s.bank = 0xFFFFu;
     s.map = map_phys_window(ENUMA_CAM_APPS_SMMU_PHYS, ENUMA_CAM_APPS_SMMU_SIZE, &s.va);
     if (!s.map || !s.va) return -1;
 
     auto sr = [&](uint32_t off) -> uint32_t { return s.va[off / 4u]; };
+    auto sw = [&](uint32_t off, uint32_t v) { s.va[off / 4u] = v; cam_dsb(); };
     const uint32_t cr0 = sr(0x00u), id0 = sr(0x20u), id1 = sr(0x24u);
     if ((cr0 & (1u << 3)) != 0u) return -2;
     const uint32_t streams = id0 & 0xFFu;
@@ -616,28 +623,78 @@ static int cam_smmu_route_ife(CamSmmuState &s)
     static const uint32_t kSids[4] = { 0x800u, 0x801u, 0x840u, 0x841u };
     uint32_t routed = 0u;
     uint32_t found_cb = 0xFFFFu;
-    for (uint32_t n = 0u; n < 4u; ++n) {
-        for (uint32_t i = 0u; i < streams; ++i) {
-            uint32_t smr = sr(0x800u + 4u * i);
-            uint32_t s2cr = sr(0xC00u + 4u * i);
-            if ((smr & (1u << 31)) == 0u) continue;
-            uint32_t sid = smr & 0x7FFFu;
-            uint32_t mask = (smr >> 16) & 0x7FFFu;
-            if ((sid & ~mask) != (kSids[n] & ~mask)) continue;
-            uint32_t type = (s2cr >> 16) & 3u;
-            uint32_t cb = s2cr & 0xFFu;
-            if (type == 0u && cb < banks && (sr(cb_off(cb)) & 1u) == 0u) {
-                routed |= (1u << n);
-                s.slots[n] = i;
-                found_cb = cb;
-                break;
+    uint32_t shared_bank = 0xFFFFu;
+    bool free_slot[128] = {};
+    uint32_t n_free = 0u;
+    for (uint32_t i = 0u; i < streams; ++i) {
+        uint32_t smr = sr(0x800u + 4u * i);
+        uint32_t s2cr = sr(0xC00u + 4u * i);
+        if ((smr & (1u << 31)) == 0u) {
+            free_slot[i] = true;
+            ++n_free;
+            continue;
+        }
+        uint32_t sid = smr & 0x7FFFu;
+        uint32_t mask = (smr >> 16) & 0x7FFFu;
+        uint32_t type = (s2cr >> 16) & 3u;
+        uint32_t cb = s2cr & 0xFFu;
+        if (type == 0u && cb < banks && (sr(cb_off(cb)) & 1u) == 0u) {
+            if (shared_bank == 0xFFFFu && cb != 4u && cb != 6u && cb != 7u && cb != 8u &&
+                sr((1u << s.shift) + 4u * cb) == 0x10000u) {
+                shared_bank = cb;
+            }
+            for (uint32_t n = 0u; n < 4u; ++n) {
+                if ((routed & (1u << n)) == 0u && (sid & ~mask) == (kSids[n] & ~mask)) {
+                    routed |= (1u << n);
+                    found_cb = cb;
+                }
             }
         }
     }
-    if (routed != 0x0Fu) {
-        return -9; // Require ALL 4 CAMSS SIDs routed to pass-through CB by UEFI
+    if ((routed & 0x05u) == 0x05u) {
+        // UEFI ArmSmmuDetachLib pre-routed CAMSS IFE-lite SIDs 0x800 & 0x840 to pass-through CB (e.g. CB9).
+        // On SM8250, 0x801/0x841 are masked/rejected by apps-smmu SMR; accept 0x05 with ZERO EL1 GR0/GR1 writes.
+        s.bank = found_cb;
+        return static_cast<int>(routed);
     }
-    s.bank = found_cb;
+    // Controlled GR0-only fallback (never touch GR1, never touch CB4/6/7/8).
+    uint32_t target_cb = (shared_bank != 0xFFFFu) ? shared_bank : found_cb;
+    if (target_cb == 0xFFFFu || target_cb == 4u || target_cb == 6u || target_cb == 7u || target_cb == 8u) {
+        enuma_cam_cap_diag[10] = routed | (streams << 8) | (banks << 16);
+        return -9;
+    }
+    uint32_t needed = 0u;
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        if ((routed & (1u << n)) == 0u) ++needed;
+    }
+    if (n_free < needed) {
+        enuma_cam_cap_diag[10] = routed | (n_free << 8) | (target_cb << 16);
+        return -9;
+    }
+    s.bank = target_cb;
+    uint32_t slot_idx = 0u;
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        if ((routed & (1u << n)) != 0u) continue;
+        while (slot_idx < streams && !free_slot[slot_idx]) ++slot_idx;
+        if (slot_idx >= streams) break;
+        const uint32_t i = slot_idx++;
+        s.slots[n] = i;
+        s.old_s2cr[n] = sr(0xC00u + 4u * i);
+        sw(0xC00u + 4u * i, target_cb & 0xFFu);
+        sw(0x800u + 4u * i, (1u << 31) | (0x400u << 16) | kSids[n]);
+        if ((sr(0x800u + 4u * i) & (1u << 31)) != 0u) {
+            routed |= (1u << n);
+        } else {
+            sw(0x800u + 4u * i, (1u << 31) | kSids[n]);
+            if ((sr(0x800u + 4u * i) & (1u << 31)) != 0u) {
+                routed |= (1u << n);
+            }
+        }
+    }
+    enuma_cam_cap_diag[10] = 0x80000000u | routed | (target_cb << 8);
+    if (routed != 0x0Fu) {
+        return -9;
+    }
     return static_cast<int>(routed);
 }
 
@@ -646,9 +703,18 @@ static uint32_t cam_smmu_unroute_ife(CamSmmuState &s)
     uint32_t fsr = 0u;
     if (s.va && s.bank != 0xFFFFu) {
         fsr = s.va[((s.pages + s.bank) << s.shift) / 4u + 0x58u / 4u];
+        for (uint32_t n = 0u; n < 4u; ++n) {
+            if (s.slots[n] != 0xFFFFu) {
+                const uint32_t i = s.slots[n];
+                s.va[(0x800u + 4u * i) / 4u] = 0u;
+                s.va[(0xC00u + 4u * i) / 4u] = s.old_s2cr[n];
+                cam_dsb();
+            }
+        }
     }
     for (uint32_t n = 0u; n < 4u; ++n) {
         s.slots[n] = 0xFFFFu;
+        s.old_s2cr[n] = 0u;
     }
     s.new_bank = false;
     if (s.map) {
@@ -1466,6 +1532,8 @@ static void cam_stream_worker(void *, wait_result_t)
                     cam_dsb();
                     // Re-arm IFE-lite WM0 for the chosen slot
                     uint64_t dst_pa = iovas[cur_slot];
+                    ife[IFE_LITE_BUS_WR_IRQ_CLEAR0 / 4u] = 0xFFFFFFFFu;
+                    ife[IFE_LITE_BUS_WR_IRQ_CMD / 4u]    = 1u;
                     ife[IFE_LITE_WM0_IMAGE_ADDR / 4u] = static_cast<uint32_t>(dst_pa & 0xFFFFFFFFu);
                     ife[IFE_LITE_WM0_CFG / 4u]        = IFE_LITE_WM0_CFG_EN;
                     ife[IFE_LITE_WM0_REG_UPDATE / 4u] = 1u;
@@ -1486,6 +1554,8 @@ static void cam_stream_worker(void *, wait_result_t)
                             break;
                         }
                     }
+                    ife[IFE_LITE_WM0_CFG / 4u] = 0u;
+                    cam_dsb();
                     if (!done) {
                         ctl->timeouts = ctl->timeouts + 1u;
                         if (++consec_to >= 10u) {
@@ -1509,10 +1579,11 @@ static void cam_stream_worker(void *, wait_result_t)
                     if ((seq & 7u) == 0u) {
                         const volatile uint8_t *fb = reinterpret_cast<const volatile uint8_t *>(frames) +
                                                      cur_slot * ENUMA_CAMERA_SLOT_BYTES;
+                        const uint32_t ae_stride = stride;
                         uint32_t sum = 0u, cnt = 0u;
                         for (uint32_t y = 64u; y < lines; y += 64u) {
                             for (uint32_t x = 64u; x < OV8856_MODE_WIDTH; x += 64u) {
-                                sum += fb[y * stride + (x / 4u) * 5u + (x % 4u)];
+                                sum += fb[y * ae_stride + (x / 4u) * 5u + (x % 4u)];
                                 ++cnt;
                             }
                         }
@@ -1618,7 +1689,8 @@ static void enuma_camera_c5_init_and_publish(void)
     g_c5_ctl->state = EnumaCameraIdle;
     g_c5_ctl->width = ENUMA_CAMERA_FRONT_WIDTH;
     g_c5_ctl->height = ENUMA_CAMERA_FRONT_HEIGHT;
-    g_c5_ctl->stride = sm8250_raw10_stride_bytes(OV8856_MODE_WIDTH);
+    g_c5_ctl->stride = sm8250_raw10_stride_bytes(OV8856_MODE_WIDTH); // 2064 B = align16(2050)
+    g_c5_ctl->bayer_order = ENUMA_CAM_BAYER_BGGR;
     g_c5_ctl->data_type = ENUMA_CAMERA_DT_RAW10;
     g_c5_ctl->buffers = ENUMA_CAMERA_MAX_BUFFERS;
     for (uint32_t i = 0u; i < ENUMA_CAMERA_MAX_BUFFERS; ++i) {

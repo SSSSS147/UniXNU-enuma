@@ -121,6 +121,10 @@ extern CFUUIDRef CFUUIDGetConstantUUIDWithBytes(
     uint8_t b8, uint8_t b9, uint8_t b10, uint8_t b11,
     uint8_t b12, uint8_t b13, uint8_t b14, uint8_t b15);
 extern CFUUIDRef CFUUIDCreateFromUUIDBytes(CFAllocatorRef alloc, CFUUIDBytes bytes);
+typedef unsigned long CFTypeID;
+extern CFTypeID  CFGetTypeID(CFTypeRef cf);
+extern CFTypeID  CFNumberGetTypeID(void);
+extern Boolean   CFNumberGetValue(CFNumberRef number, CFIndex theType, void *valuePtr);
 extern Boolean   CFEqual(CFTypeRef cf1, CFTypeRef cf2);
 extern void      CFRelease(CFTypeRef cf);
 extern CFStringRef CFStringCreateWithCString(CFAllocatorRef alloc, const char *cStr,
@@ -849,12 +853,68 @@ static void *connect_retry_thread(void *arg)
     return NULL;
 }
 
+static void load_persisted_audio_state(AudioServerPlugInHostRef host, Float32 *outVol, Boolean *outMuted)
+{
+    if (!host || !host->CopyFromStorage) {
+        return;
+    }
+    CFStringRef kVol = CFStringCreateWithCString(kCFAllocatorDefault, "enuma.volume.milli", kCFStringEncodingUTF8);
+    if (kVol) {
+        CFPropertyListRef val = NULL;
+        if (host->CopyFromStorage(host, kVol, &val) == kAudioHardwareNoError && val) {
+            if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+                int32_t milli = 0;
+                if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &milli)) {
+                    if (milli < 0) milli = 0;
+                    if (milli > 1000) milli = 1000;
+                    *outVol = (Float32)milli / 1000.0f;
+                }
+            }
+            CFRelease(val);
+        }
+        CFRelease(kVol);
+    }
+    CFStringRef kMute = CFStringCreateWithCString(kCFAllocatorDefault, "enuma.muted", kCFStringEncodingUTF8);
+    if (kMute) {
+        CFPropertyListRef val = NULL;
+        if (host->CopyFromStorage(host, kMute, &val) == kAudioHardwareNoError && val) {
+            if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+                int32_t m = 0;
+                if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &m)) {
+                    *outMuted = (m != 0) ? 1 : 0;
+                }
+            }
+            CFRelease(val);
+        }
+        CFRelease(kMute);
+    }
+}
+
+static void save_persisted_audio_int(AudioServerPlugInHostRef host, const char *key, int32_t value)
+{
+    if (!host || !host->WriteToStorage || !key) {
+        return;
+    }
+    CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+    CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &value);
+    if (k && n) {
+        (void)host->WriteToStorage(host, k, n);
+    }
+    if (n) CFRelease(n);
+    if (k) CFRelease(k);
+}
+
 static OSStatus Enuma_Initialize(AudioServerPlugInDriverRef inDriver,
                                  AudioServerPlugInHostRef inHost)
 {
     (void)inDriver;
+    Float32 initVol = gVolumeScalar;
+    Boolean initMuted = gMuted;
+    load_persisted_audio_state(inHost, &initVol, &initMuted);
     pthread_mutex_lock(&gStateLock);
     gHost = inHost;
+    gVolumeScalar = initVol;
+    gMuted = initMuted;
     init_host_ticks_per_frame();
     io_connect_t conn = get_kernel_audio_conn_locked();
     kernel_sync_volume_locked(gVolumeScalar);
@@ -2002,6 +2062,11 @@ static OSStatus Enuma_SetPropertyData(AudioServerPlugInDriverRef inDriver,
         host = gHost;
         pthread_mutex_unlock(&gStateLock);
 
+        int32_t milli = (int32_t)(newScalar * 1000.0f + 0.5f);
+        if (milli < 0) milli = 0;
+        if (milli > 1000) milli = 1000;
+        save_persisted_audio_int(host, "enuma.volume.milli", milli);
+
         changed[0] = (AudioObjectPropertyAddress){
             kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
         };
@@ -2019,6 +2084,8 @@ static OSStatus Enuma_SetPropertyData(AudioServerPlugInDriverRef inDriver,
         kernel_sync_mute_locked(gMuted);
         host = gHost;
         pthread_mutex_unlock(&gStateLock);
+
+        save_persisted_audio_int(host, "enuma.muted", newMuted ? 1 : 0);
 
         changed[0] = (AudioObjectPropertyAddress){
             kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain

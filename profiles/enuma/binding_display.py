@@ -90,7 +90,7 @@ def transform_display_sources(native_src, enuma_src):
         '            _steady_30=_is30?(_steady_30<10u?_steady_30+1u:10u):0u;\n'
         '            _steady_24=_is24?(_steady_24<10u?_steady_24+1u:10u):0u;\n'
         '            const bool _steady_cadence=(_steady_60>=3u || _steady_30>=3u || _steady_24>=3u);\n'
-        '            if(!_steady_cadence && _du>9500ULL && _du<50000ULL){__atomic_store_n(&enuma_last_frame_miss_ns,_fns,__ATOMIC_RELEASE);'
+        '            if(!_steady_cadence && _du>13500ULL && _du<50000ULL){__atomic_store_n(&enuma_last_frame_miss_ns,_fns,__ATOMIC_RELEASE);'
         'if(&enuma_cpufreq_kick)enuma_cpufreq_kick();if(&enuma_gpu_dcvs_kick)enuma_gpu_dcvs_kick();}\n'
         '            const uint32_t _fi=enuma_frame_dt_idx;enuma_frame_dt_ring[_fi&255u]=uint32_t(_du);'
         '__atomic_store_n(&enuma_frame_dt_idx,_fi+1u,__ATOMIC_RELEASE);}}}\n' +

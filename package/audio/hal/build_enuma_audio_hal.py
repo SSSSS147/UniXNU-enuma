@@ -52,7 +52,8 @@ install-name:    '/System/Library/Frameworks/CoreFoundation.framework/CoreFounda
 exports:
   - targets:         [ arm64-ios ]
     symbols:         [ _CFDictionaryCreateMutable, _CFDictionarySetValue,
-                       _CFEqual, _CFNumberCreate, _CFRelease,
+                       _CFEqual, _CFGetTypeID, _CFNumberCreate,
+                       _CFNumberGetTypeID, _CFNumberGetValue, _CFRelease,
                        _CFStringCreateWithCString, _CFUUIDCreateFromUUIDBytes,
                        _CFUUIDGetConstantUUIDWithBytes,
                        _kCFAllocatorDefault, _kCFBooleanFalse, _kCFBooleanTrue,
