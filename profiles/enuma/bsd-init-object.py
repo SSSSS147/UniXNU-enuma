@@ -34,10 +34,14 @@ def stage(text):
         "\tenuma_storegeom_report();\n\tabsolutetime_to_nanoseconds"))
     anchor = "bsd_init(void)\n{"
     text = replace_once(text, anchor, anchor + "\n\textern void enuma_bp_checkpoint(unsigned);\n"
-                        "\tenuma_bp_checkpoint(1);")
+                        "\tenuma_bp_checkpoint(1);\n"
+                        "\textern void enuma_boot_timing_mark_now(unsigned id);\n"
+                        "\tenuma_boot_timing_mark_now(3u /* ENUMA_BM_BSD_INIT */);")
     anchor = "\tload_init_program(p);"
     text = replace_once(text, anchor, "\textern void enuma_bp_checkpoint(unsigned);\n"
-                        "\tenuma_bp_checkpoint(2);\n" + anchor)
+                        "\tenuma_bp_checkpoint(2);\n"
+                        "\textern void enuma_boot_timing_mark_now(unsigned id);\n"
+                        "\tenuma_boot_timing_mark_now(8u /* ENUMA_BM_LOAD_INIT */);\n" + anchor)
     devfs = ("\t\tdevfs_kernel_mount(mounthere);\n"
              "\t}\n"
              "#endif /* DEVFS */\n")

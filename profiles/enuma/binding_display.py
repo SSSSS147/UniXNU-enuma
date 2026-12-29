@@ -187,6 +187,7 @@ def transform_display_sources(native_src, enuma_src):
         'static uint32_t gEnumaIdleTickToggle = 0;\n'
         'static uint32_t gEnumaVsyncIdleDiv = 1u;\n'
         'void enuma_dpu_set_slot_ubwc(uint32_t iova, uint32_t active, uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch, uint32_t total_bytes) __attribute__((weak_import));\n'
+        'void enuma_boot_timing_mark_now(unsigned id) __attribute__((weak_import));\n'
         'volatile uint32_t enuma_dpu_ubwc_diag[8] = {}; // [0]ready [1]decVer [2]ubwcFlips [3]uerrEvents [4]lastErr [5]mdss144 [6]ctrl2 [7]pred\n'
         'volatile uint32_t enuma_disp_rej_diag[8] = {}; // [0]cnt [1]reason [2]opt0 [3]surfW [4]surfH [5]srcW [6]srcH [7]dstW\n'
         'volatile uint32_t enuma_disp_last_diag[16] = {}; // [0..3]bytes[0..15] [4..6]masks [7..10]src [11..14]dst [15](sw<<16|sh|ubwc?0x80000000)\n'
@@ -361,6 +362,7 @@ def transform_display_sources(native_src, enuma_src):
         native_disp,
         "    bool directOn=false,directBoot=true;\n",
         "    bool directOn=false,directBoot=true,bootBlanked=false,firstFramePresented=false;\n"
+        "    uint32_t bootDirectFlips=0u;\n"
         "    // SM8250 DPU 6.0 QSEED3 3.0 dual-VIG hardware scaler (+0xa00 in VIG0/VIG1).\n"
         "    bool dpuScale=false,programmedScale=false,dpuUbwc=false,programmedUbwc=false;\n"
         "    volatile uint32_t *mdss=nullptr;\n"
@@ -509,6 +511,11 @@ def transform_display_sources(native_src, enuma_src):
         "        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n",
         "    void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {\n"
         "        shownStride=stride;\n"
+        "        if(slot && iova!=kBootIova && bootDirectFlips<4u) {\n"
+        "            ++bootDirectFlips;\n"
+        "            if(bootDirectFlips==1u && &enuma_boot_timing_mark_now)enuma_boot_timing_mark_now(20u /* ENUMA_BM_FLIP_1 */);\n"
+        "            else if(bootDirectFlips==4u && &enuma_boot_timing_mark_now)enuma_boot_timing_mark_now(21u /* ENUMA_BM_FLIP_4 */);\n"
+        "        }\n"
         "        uint32_t cw=0,ch=0;getDisplayDimensions(&cw,&ch);\n"
         "        const bool isUbwc=(slot!=nullptr) && slot->ubwcActive && dpuUbwc && (iova!=kBootIova);\n"
         "        const bool doScale=(iova!=kBootIova) && dpuScale && cw && ch && !(cw&1u) && (cw!=dpuPanelW || ch!=dpuPanelH);\n"

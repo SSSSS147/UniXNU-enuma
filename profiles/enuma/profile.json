@@ -89,8 +89,8 @@
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "15c0aa58c9fa6857bf2d45179e6600789dad219d4b535306109bc911c1ebfb93",
-      "bytes": 179359
+      "sha256": "bfeda3b7632b26d31e26bf47ba2036bdfcf0bb45d96ea604c23b0da433078153",
+      "bytes": 184920
     },
     {
       "path": "package/usb/EnumaLastHangCore.h",
@@ -382,7 +382,7 @@
         },
         {
           "path": "profiles/enuma/store-ufs.py",
-          "sha256": "ee624570428d0a38916aafd9545a87ad14a67b5c14c3763f48cfe753046e963f",
+          "sha256": "213da53efa4e74bdbed7171408f59bd5bd00ee308cb44b12eb9e99e3abfd49f4",
           "kind": "source"
         },
         {
@@ -487,7 +487,7 @@
         },
         {
           "path": "profiles/enuma/store-ramblock.py",
-          "sha256": "394e8282e20dd051b61afe44e5de2f760054131658d622eb8d499e60df6e60ac",
+          "sha256": "52538cd97a4634f96b23989a82b478bd5e5916899b75b85141b321450273a23d",
           "kind": "source"
         },
         {
@@ -788,7 +788,7 @@
         },
         {
           "path": "profiles/enuma/arkv-objects.py",
-          "sha256": "fea31d7697a7ebdee86712262869729d660ef2a5796cfee0e495337ee50700d7",
+          "sha256": "a2dacd2a97ed0bfe9c2e80be8d830c44cc333efa348d9069d58c213b94739887",
           "kind": "source"
         },
         {
@@ -2213,7 +2213,7 @@
         {
           "path": "profiles/enuma/pe-init-object.py",
           "kind": "source",
-          "sha256": "125d538de8ec97e5424a330458478bdfe3a2dd725924587fc6f10187528f0936"
+          "sha256": "c28bf92bd4cc77144920477c133fc20c6bb7419aa85f096280426e9d289c5e97"
         },
         {
           "path": "scripts/enuma_core_common.py",
@@ -2425,7 +2425,7 @@
         {
           "path": "profiles/enuma/bsd-init-object.py",
           "kind": "source",
-          "sha256": "fae9e4281ce02dfce527f4c06a9f4bb4f24c83bd9d8b766c58552306b427846e"
+          "sha256": "551e20b7c4e8b342e73187beb8eba7356347397616f87a23830717d3c7aa5a3a"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",
@@ -3022,7 +3022,7 @@
         },
         {
           "path": "package/EnumaFirstBootPrefs.c",
-          "sha256": "f819821d78f356a272831de7ff67eea19cc7ed45982e372ea4d88480c19bb295",
+          "sha256": "5f9e02c33456ab78787509fa40d3c0081f198a8dea31a26530e2eb6c7ade392c",
           "kind": "source"
         }
       ],
@@ -3985,7 +3985,7 @@
         {
           "path": "profiles/enuma/binding_display.py",
           "kind": "source",
-          "sha256": "a98962523eff260bd6540d9d89d1cb8e679c4828a4653311e19818457c054c8e"
+          "sha256": "0a6c636c9ed0e4100d8606cfa86f7423741fb56751ab6ffb6dc0c0ef4c537ff8"
         },
         {
           "path": "profiles/enuma/direct-board.py",
@@ -5253,7 +5253,7 @@
         {
           "path": "package/camera/EnumaCameraDriver.cpp",
           "kind": "source",
-          "sha256": "9a1c98e53bf99fc3b765577d453e21f423880a7983af15a67c4c6896c3ef7b8e"
+          "sha256": "fcbf13ed6ad9d096df9f9e35bac00fa21823f7c88625595b4d70f281b676ebf6"
         },
         {
           "path": "package/video/EnumaVenusCore.h",

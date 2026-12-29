@@ -54,6 +54,11 @@ extern "C" volatile uint32_t native_ufs_peak_busy __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_write_zc_ops __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_bounce_ops __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_irq_mode __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_async_enabled __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_async_reads __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_async_writes __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_async_errors __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_async_peak __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ufs_link_diag[8] __attribute__((weak_import));
 extern "C" int enuma_ufs_bench_run(void *out) __attribute__((weak_import));
 static struct enuma_boot_timing_state g_boot_timing;
@@ -2426,6 +2431,16 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                      (&native_ufs_irq_mode) ? native_ufs_irq_mode : 0u,
                      (&native_ufs_irq_count) ? native_ufs_irq_count : 0u,
                      (&native_ufs_sleep_count) ? native_ufs_sleep_count : 0u);
+            tx_enqueue_str(c, line);
+        }
+        if (&native_ufs_async_enabled) {
+            snprintf(line, sizeof(line),
+                     "UFS_ASYNC en=%u r=%u w=%u err=%u pk=%u\r\n",
+                     native_ufs_async_enabled,
+                     (&native_ufs_async_reads) ? native_ufs_async_reads : 0u,
+                     (&native_ufs_async_writes) ? native_ufs_async_writes : 0u,
+                     (&native_ufs_async_errors) ? native_ufs_async_errors : 0u,
+                     (&native_ufs_async_peak) ? native_ufs_async_peak : 0u);
             tx_enqueue_str(c, line);
         }
         tx_enqueue_str(c, "=== END UFS ===\r\n");

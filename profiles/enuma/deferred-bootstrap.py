@@ -20,7 +20,8 @@ NM = "/usr/bin/llvm-nm"
 OBJDUMP = "/usr/bin/llvm-objdump"
 FUNCTION_SYMBOLS = {"_native_legacy_display_probe", "_native_legacy_display_late_probe",
                     "_enuma_hid_standin_start", "_enuma_bp_display_sample",
-                    "_enuma_hid_digitizer_sample", "_enuma_torch_set"}
+                    "_enuma_hid_digitizer_sample", "_enuma_torch_set",
+                    "_enuma_boot_timing_mark_now"}
 DATA_SYMBOLS = {"_native_touch_hid_reports"}
 SYMBOLS = FUNCTION_SYMBOLS | DATA_SYMBOLS
 
@@ -28,7 +29,7 @@ SYMBOLS = FUNCTION_SYMBOLS | DATA_SYMBOLS
 def validate_symbols(defined, undefined):
     names = defined.splitlines()
     if len(names) != len(SYMBOLS) or set(names) != SYMBOLS or undefined.strip():
-        raise ValueError("deferred bootstrap placeholders must define exactly six symbols and import nothing")
+        raise ValueError("deferred bootstrap placeholders must define exactly seven symbols and import nothing")
 
 
 def validate_code(disassembly):

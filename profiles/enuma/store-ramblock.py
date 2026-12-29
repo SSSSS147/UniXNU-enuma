@@ -58,6 +58,259 @@ def patch_persist_overlay(text, replace_once):
     return text
 
 
+def patch_ramblock_async(ram_txt, replace_once):
+    """Wire disk1 (userdata) direct-mode reads and writes into native_ufs_store_async_rw -> IOStorage::complete."""
+    ram_txt = replace_once(
+        ram_txt,
+        "int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);\n",
+        "int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);\n"
+        "typedef void (*native_ufs_async_cb_t)(void *ctx, int ok, uint32_t bytes);\n"
+        "int native_ufs_store_async_rw(uint64_t, uint32_t, void *, int, int, native_ufs_async_cb_t, void *);\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "  struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};\n"
+        "  uint32_t inflight = 0;   // direct requests running without the gate (gate held to change it)\n",
+        "  struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};\n"
+        "  uint32_t asyncWritesInflight = 0;\n"
+        "  bool flushDraining = false;\n"
+        "  uint32_t inflight = 0;   // direct requests running without the gate (gate held to change it)\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "    IORWLockWrite(flushRw);   // waits for the writes in progress; their bits are set when they release it\n",
+        "    IORWLockWrite(flushRw);   // waits for the writes in progress; their bits are set when they release it\n"
+        "    IOLockLock(rangeLock);\n"
+        "    flushDraining = true;\n"
+        "    while (asyncWritesInflight > 0u) IOLockSleep(rangeLock, &asyncWritesInflight, THREAD_UNINT);\n"
+        "    IOLockUnlock(rangeLock);\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "    IORWLockUnlock(flushRw);\n",
+        "    IOLockLock(rangeLock);\n"
+        "    flushDraining = false;\n"
+        "    IOLockWakeup(rangeLock, &flushDraining, false);\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "    IORWLockUnlock(flushRw);\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "  IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);\n",
+        "  struct RamAsyncReq {\n"
+        "    NativeRamBlock *self;\n"
+        "    IOMemoryDescriptor *buffer;\n"
+        "    IOStorageCompletion completion;\n"
+        "    uint8_t *stageBuf;\n"
+        "    uint64_t firstPage;\n"
+        "    uint64_t lastPage;\n"
+        "    uint32_t nPages;\n"
+        "    uint32_t skip;\n"
+        "    uint64_t bytes;\n"
+        "    uint64_t entered;\n"
+        "    uint64_t waited;\n"
+        "    bool isWrite;\n"
+        "  };\n"
+        "  bool tryTakeAsyncRange(uint64_t first, uint64_t last, bool isWrite) {\n"
+        "    IOLockLock(rangeLock);\n"
+        "    if (isWrite && flushDraining) { IOLockUnlock(rangeLock); return false; }\n"
+        "    int slot = -1;\n"
+        "    for (unsigned k = 0; k < kRanges; ++k) {\n"
+        "      if (!ranges[k].used) { if (slot < 0) slot = static_cast<int>(k); continue; }\n"
+        "      if (ranges[k].first <= last && first <= ranges[k].last) { IOLockUnlock(rangeLock); return false; }\n"
+        "    }\n"
+        "    if (slot < 0) { IOLockUnlock(rangeLock); return false; }\n"
+        "    ranges[slot] = {first, last, true};\n"
+        "    if (isWrite) ++asyncWritesInflight;\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "    return true;\n"
+        "  }\n"
+        "  void giveAsyncRange(uint64_t first, uint64_t last, bool isWrite) {\n"
+        "    IOLockLock(rangeLock);\n"
+        "    for (unsigned k = 0; k < kRanges; ++k)\n"
+        "      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last) { ranges[k].used = false; break; }\n"
+        "    if (isWrite) {\n"
+        "      if (asyncWritesInflight > 0u) --asyncWritesInflight;\n"
+        "      if (asyncWritesInflight == 0u && flushDraining) IOLockWakeup(rangeLock, &asyncWritesInflight, false);\n"
+        "    }\n"
+        "    IOLockWakeup(rangeLock, ranges, false);\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "  }\n"
+        "  static void ramAsyncComplete(void *ctx, int ok, uint32_t xferBytes) {\n"
+        "    RamAsyncReq *req = static_cast<RamAsyncReq *>(ctx);\n"
+        "    if (!req) return;\n"
+        "    NativeRamBlock *self = req->self;\n"
+        "    IOMemoryDescriptor *buffer = req->buffer;\n"
+        "    IOStorageCompletion comp = req->completion;\n"
+        "    uint8_t *stageBuf = req->stageBuf;\n"
+        "    const uint64_t firstPage = req->firstPage;\n"
+        "    const uint64_t lastPage = req->lastPage;\n"
+        "    const uint32_t nPages = req->nPages;\n"
+        "    const uint32_t skip = req->skip;\n"
+        "    const uint64_t bytes = req->bytes;\n"
+        "    const uint64_t entered = req->entered;\n"
+        "    const uint64_t waited = req->waited;\n"
+        "    const bool isWrite = req->isWrite;\n"
+        "    IOFree(req, sizeof(*req));\n"
+        "    uint64_t done = 0;\n"
+        "    IOReturn result = kIOReturnIOError;\n"
+        "    if (isWrite) {\n"
+        "      if (ok && xferBytes == nPages * 4096u) {\n"
+        "        StoreOps store; store.cached = self->writeBack;\n"
+        "        IOLockLock(self->bitLock);\n"
+        "        const bool committed = self->overlay.commitRun(store, firstPage, nPages);\n"
+        "        if (committed && self->writeBack) { self->unflushed = true; self->armFlush(); }\n"
+        "        IOLockUnlock(self->bitLock);\n"
+        "        if (committed) {\n"
+        "          done = bytes;\n"
+        "          result = kIOReturnSuccess;\n"
+        "          __atomic_fetch_add(&native_data_persist_writes, nPages, __ATOMIC_RELAXED);\n"
+        "          __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);\n"
+        "          native_data_persist_present = self->overlay.present;\n"
+        "          enuma_ds_pages(self->overlay.present);\n"
+        "        }\n"
+        "      }\n"
+        "      if (result != kIOReturnSuccess) {\n"
+        "        enuma_ds_reason(DS_IO);\n"
+        "        __atomic_store_n(&self->directFailed, true, __ATOMIC_RELEASE);\n"
+        "        native_data_persist_state = 5;\n"
+        "        __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);\n"
+        "      }\n"
+        "      self->giveAsyncRange(firstPage, lastPage, true);\n"
+        "    } else {\n"
+        "      if (ok && xferBytes == nPages * 4096u) {\n"
+        "        __atomic_fetch_add(&native_data_persist_loaded, nPages, __ATOMIC_RELAXED);\n"
+        "        const uint64_t copied = buffer->writeBytes(0, stageBuf + skip, bytes);\n"
+        "        done = copied;\n"
+        "        result = (copied == bytes) ? kIOReturnSuccess : kIOReturnIOError;\n"
+        "        if (result == kIOReturnSuccess && !__atomic_load_n(&self->directFailed, __ATOMIC_ACQUIRE) &&\n"
+        "            !__atomic_load_n(&native_data_persist_writes, __ATOMIC_RELAXED)) {\n"
+        "          enuma_ds_set(1u << DS_READ, 1u << DS_READ);\n"
+        "        }\n"
+        "      } else {\n"
+        "        enuma_ds_reason(DS_IO);\n"
+        "        native_data_persist_state = 5;\n"
+        "        __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);\n"
+        "      }\n"
+        "      buffer->complete(kIODirectionIn);\n"
+        "      self->giveAsyncRange(firstPage, lastPage, false);\n"
+        "    }\n"
+        "    self->giveStage(stageBuf);\n"
+        "    const uint64_t spent = mach_absolute_time() - entered;\n"
+        "    __atomic_fetch_add(isWrite ? &native_data_io_writes : &native_data_io_reads, 1, __ATOMIC_RELAXED);\n"
+        "    __atomic_fetch_add(isWrite ? &native_data_io_write_bytes : &native_data_io_read_bytes, bytes, __ATOMIC_RELAXED);\n"
+        "    __atomic_fetch_add(isWrite ? &native_data_io_write_ticks : &native_data_io_read_ticks, spent, __ATOMIC_RELAXED);\n"
+        "    __atomic_fetch_add(isWrite ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);\n"
+        "    __atomic_fetch_add(&native_data_io_gate_ticks, waited, __ATOMIC_RELAXED);\n"
+        "    for (uint64_t seen = __atomic_load_n(&native_data_io_max_ticks, __ATOMIC_RELAXED); spent > seen &&\n"
+        "         !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}\n"
+        "    if (result) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);\n"
+        "    IOLockLock(self->gate);\n"
+        "    if (!--self->inflight && !self->online) IOLockWakeup(self->gate, &self->inflight, false);\n"
+        "    IOLockUnlock(self->gate);\n"
+        "    if (comp.action) comp.action(comp.target, comp.parameter, result, done);\n"
+        "    if (buffer) buffer->release();\n"
+        "    self->release();\n"
+        "  }\n"
+        "  bool tryDirectAsync(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes,\n"
+        "                      uint64_t entered, uint64_t waited, IOStorageCompletion *completion) {\n"
+        "    if (!overlay.active) return false;\n"
+        "    const bool isWrite = (buffer->getDirection() == kIODirectionOut);\n"
+        "    if (isWrite && (overlay.readOnly || __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE))) return false;\n"
+        "    const uint64_t first = offset / 4096u;\n"
+        "    const uint64_t last = (offset + bytes - 1u) / 4096u;\n"
+        "    const uint32_t skip = static_cast<uint32_t>(offset & 4095u);\n"
+        "    const uint64_t nPages64 = last - first + 1u;\n"
+        "    if (nPages64 == 0u || nPages64 > kStagePages) return false;\n"
+        "    const uint32_t nPages = static_cast<uint32_t>(nPages64);\n"
+        "    if (isWrite) {\n"
+        "      if (skip != 0u || (bytes & 4095u) != 0u) return false;\n"
+        "      if (!writeBack) {\n"
+        "        bool allHas = true;\n"
+        "        IOLockLock(bitLock);\n"
+        "        for (uint64_t p = first; p <= last; ++p) if (!overlay.has(p)) { allHas = false; break; }\n"
+        "        IOLockUnlock(bitLock);\n"
+        "        if (!allHas) return false;\n"
+        "      }\n"
+        "    } else {\n"
+        "      bool allHas = true;\n"
+        "      IOLockLock(bitLock);\n"
+        "      for (uint64_t p = first; p <= last; ++p) if (!overlay.has(p)) { allHas = false; break; }\n"
+        "      IOLockUnlock(bitLock);\n"
+        "      if (!allHas) return false;\n"
+        "    }\n"
+        "    uint8_t *stageBuf = tryTakeStage();\n"
+        "    if (!stageBuf) return false;\n"
+        "    if (!tryTakeAsyncRange(first, last, isWrite)) { giveStage(stageBuf); return false; }\n"
+        "    if (isWrite) {\n"
+        "      if (buffer->readBytes(0, stageBuf, bytes) != bytes) {\n"
+        "        giveAsyncRange(first, last, true);\n"
+        "        giveStage(stageBuf);\n"
+        "        return false;\n"
+        "      }\n"
+        "    } else {\n"
+        "      if (buffer->prepare(kIODirectionIn) != kIOReturnSuccess) {\n"
+        "        giveAsyncRange(first, last, false);\n"
+        "        giveStage(stageBuf);\n"
+        "        return false;\n"
+        "      }\n"
+        "    }\n"
+        "    RamAsyncReq *req = static_cast<RamAsyncReq *>(IOMalloc(sizeof(*req)));\n"
+        "    if (!req) {\n"
+        "      if (!isWrite) buffer->complete(kIODirectionIn);\n"
+        "      giveAsyncRange(first, last, isWrite);\n"
+        "      giveStage(stageBuf);\n"
+        "      return false;\n"
+        "    }\n"
+        "    this->retain();\n"
+        "    if (!isWrite) buffer->retain();\n"
+        "    req->self = this;\n"
+        "    req->buffer = isWrite ? nullptr : buffer;\n"
+        "    req->completion = *completion;\n"
+        "    req->stageBuf = stageBuf;\n"
+        "    req->firstPage = first;\n"
+        "    req->lastPage = last;\n"
+        "    req->nPages = nPages;\n"
+        "    req->skip = skip;\n"
+        "    req->bytes = bytes;\n"
+        "    req->entered = entered;\n"
+        "    req->waited = waited;\n"
+        "    req->isWrite = isWrite;\n"
+        "    const int submitted = native_ufs_store_async_rw(\n"
+        "        persist::pageBlock(overlay.pages, first), nPages, stageBuf,\n"
+        "        isWrite ? 1 : 0, (isWrite && !writeBack) ? 1 : 0, ramAsyncComplete, req);\n"
+        "    if (submitted) return true;\n"
+        "    if (!isWrite) { buffer->release(); buffer->complete(kIODirectionIn); }\n"
+        "    this->release();\n"
+        "    IOFree(req, sizeof(*req));\n"
+        "    giveAsyncRange(first, last, isWrite);\n"
+        "    giveStage(stageBuf);\n"
+        "    return false;\n"
+        "  }\n"
+        "  IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "  if (direct) {\n"
+        "    ++inflight;\n"
+        "    IOLockUnlock(gate);\n"
+        "    uint64_t done = 0, waited = gated - entered;\n",
+        "  if (direct) {\n"
+        "    ++inflight;\n"
+        "    IOLockUnlock(gate);\n"
+        "    if (tryDirectAsync(buffer, block * 512, bytes, entered, gated - entered, completion)) {\n"
+        "      return kIOReturnSuccess;\n"
+        "    }\n"
+        "    uint64_t done = 0, waited = gated - entered;\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "    completion->action(completion->target, completion->parameter, result, done);\n",
+        "    if (completion && completion->action) completion->action(completion->target, completion->parameter, result, done);\n",
+    )
+    return ram_txt
+
+
 def build(headers, output):
     core = load_core()
     output.mkdir()
@@ -81,6 +334,7 @@ def build(headers, output):
         "  static constexpr unsigned kReadExtra = 3;",
         "  static constexpr unsigned kReadExtra = 15;",
     )
+    ram_txt = patch_ramblock_async(ram_txt, candidate["replace_once"])
     source.write_text(ram_txt)
     direct_hdr = base / "source/DirectDisk.h"
     direct_hdr.write_text(candidate["replace_once"](

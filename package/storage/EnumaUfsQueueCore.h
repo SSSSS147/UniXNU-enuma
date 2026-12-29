@@ -423,6 +423,347 @@ struct enuma_ufs_bench_result {
     uint32_t elapsed_ms;
 };
 
+/* ============================================================================
+ * Wave 2 (#46): UFSHCI 3.0 DME_GET state machine & Query Read Flag validation
+ * ============================================================================ */
+#define ENUMA_UFS_REG_CAP               0x00u
+#define ENUMA_UFS_REG_VER               0x08u
+#define ENUMA_UFS_REG_IS                0x20u
+#define ENUMA_UFS_REG_IE                0x24u
+#define ENUMA_UFS_REG_HCS               0x30u /* Host Controller Status (UCRDY=bit3) */
+#define ENUMA_UFS_REG_HCE               0x34u /* Host Controller Enable (HCE=bit0) */
+#define ENUMA_UFS_REG_UTRIACR           0x4Cu
+#define ENUMA_UFS_REG_UTRLBA            0x50u
+#define ENUMA_UFS_REG_UTRLBAU           0x54u
+#define ENUMA_UFS_REG_UTRLDBR           0x58u
+#define ENUMA_UFS_REG_UTRLRSR           0x60u
+#define ENUMA_UFS_REG_UICCMD            0x90u
+#define ENUMA_UFS_REG_UICCMDARG1        0x94u
+#define ENUMA_UFS_REG_UICCMDARG2        0x98u
+#define ENUMA_UFS_REG_UICCMDARG3        0x9Cu
+
+#define ENUMA_UFS_IS_UTRCS              (1u << 0)
+#define ENUMA_UFS_IS_UCCS               (1u << 10)
+#define ENUMA_UFS_HCS_DP                (1u << 0)
+#define ENUMA_UFS_HCS_UTRLRDY           (1u << 1)
+#define ENUMA_UFS_HCS_UTMRLRDY          (1u << 2)
+#define ENUMA_UFS_HCS_UCRDY             (1u << 3)
+#define ENUMA_UFS_UIC_DME_GET           0x01u
+
+/* UniPro PA MIB attributes */
+#define ENUMA_UFS_MIB_PA_ACTIVE_TX_LANES 0x1560u
+#define ENUMA_UFS_MIB_PA_TX_GEAR         0x1568u
+#define ENUMA_UFS_MIB_PA_HS_SERIES       0x156Au
+#define ENUMA_UFS_MIB_PA_RX_GEAR         0x1583u
+
+/* UFS 3.1 Query Request opcodes & Flag IDNs */
+#define ENUMA_UFS_UPIU_QUERY_REQ         0x16u
+#define ENUMA_UFS_QUERY_FUNC_STD_READ    0x01u
+#define ENUMA_UFS_QUERY_OP_READ_FLAG     0x05u
+#define ENUMA_UFS_FLAG_WRITE_BOOSTER_EN  0x0Eu
+
+struct enuma_ufs_mmio_ops {
+    uint32_t (*read32)(void *ctx, uint32_t reg);
+    void     (*write32)(void *ctx, uint32_t reg, uint32_t val);
+    void     (*barrier)(void *ctx);
+    void     (*delay_us)(void *ctx, uint32_t us);
+};
+
+enum enuma_ufs_dme_status {
+    ENUMA_UFS_DME_OK            = 0,
+    ENUMA_UFS_DME_ERR_ARGS      = 1,
+    ENUMA_UFS_DME_ERR_NOT_READY = 2, /* HCS.UCRDY (0x30 bit 3) never asserted */
+    ENUMA_UFS_DME_ERR_TIMEOUT   = 3, /* IS.UCCS (0x20 bit 10) timed out */
+    ENUMA_UFS_DME_ERR_RESULT    = 4, /* UICCMDARG2[7:0] != 0 */
+};
+
+/*
+ * UFSHCI 3.0 §7.4.1 DME_GET sequence:
+ *   1. Poll HCS (0x30) bit 3 (UCRDY) -- NEVER HCE (0x34).
+ *   2. Clear stale IS.UCCS (0x20 bit 10).
+ *   3. Write UICCMDARG1 = (attr << 16) | gen_sel_idx, ARG2 = 0, ARG3 = 0.
+ *   4. Memory barrier, then write UICCMD (0x90) = 0x01 (DME_GET).
+ *   5. Poll IS.UCCS (0x20 bit 10) until set.
+ *   6. Read UICCMDARG2[7:0] (ConfigResultCode) and UICCMDARG3 (MIBvalue).
+ *   7. W1C IS.UCCS (0x20 bit 10).
+ */
+static inline enum enuma_ufs_dme_status enuma_ufs_dme_get(
+    const struct enuma_ufs_mmio_ops *ops,
+    void *ctx,
+    uint16_t attr,
+    uint16_t gen_sel_idx,
+    uint32_t ready_polls,
+    uint32_t uccs_polls,
+    uint32_t poll_delay_us,
+    uint32_t *out_val,
+    uint32_t *out_result_code)
+{
+    if (!ops || !ops->read32 || !ops->write32 || !out_val) {
+        return ENUMA_UFS_DME_ERR_ARGS;
+    }
+    if (out_result_code) *out_result_code = 0u;
+
+    uint32_t max_rdy = ready_polls ? ready_polls : 1u;
+    bool ready = false;
+    for (uint32_t i = 0u; i < max_rdy; ++i) {
+        if ((ops->read32(ctx, ENUMA_UFS_REG_HCS) & ENUMA_UFS_HCS_UCRDY) != 0u) {
+            ready = true;
+            break;
+        }
+        if (ops->delay_us && i + 1u < max_rdy) ops->delay_us(ctx, poll_delay_us);
+    }
+    if (!ready) {
+        return ENUMA_UFS_DME_ERR_NOT_READY;
+    }
+
+    ops->write32(ctx, ENUMA_UFS_REG_IS, ENUMA_UFS_IS_UCCS);
+    ops->write32(ctx, ENUMA_UFS_REG_UICCMDARG1,
+                 ((uint32_t)attr << 16) | (uint32_t)gen_sel_idx);
+    ops->write32(ctx, ENUMA_UFS_REG_UICCMDARG2, 0u);
+    ops->write32(ctx, ENUMA_UFS_REG_UICCMDARG3, 0u);
+    if (ops->barrier) ops->barrier(ctx);
+    ops->write32(ctx, ENUMA_UFS_REG_UICCMD, ENUMA_UFS_UIC_DME_GET);
+
+    uint32_t max_uccs = uccs_polls ? uccs_polls : 1u;
+    bool completed = false;
+    for (uint32_t i = 0u; i < max_uccs; ++i) {
+        if ((ops->read32(ctx, ENUMA_UFS_REG_IS) & ENUMA_UFS_IS_UCCS) != 0u) {
+            completed = true;
+            break;
+        }
+        if (ops->delay_us && i + 1u < max_uccs) ops->delay_us(ctx, poll_delay_us);
+    }
+    if (!completed) {
+        return ENUMA_UFS_DME_ERR_TIMEOUT;
+    }
+
+    uint32_t res = ops->read32(ctx, ENUMA_UFS_REG_UICCMDARG2) & 0xffu;
+    uint32_t val = ops->read32(ctx, ENUMA_UFS_REG_UICCMDARG3);
+    ops->write32(ctx, ENUMA_UFS_REG_IS, ENUMA_UFS_IS_UCCS);
+    if (out_result_code) *out_result_code = res;
+    if (res != 0u) {
+        return ENUMA_UFS_DME_ERR_RESULT;
+    }
+    *out_val = val;
+    return ENUMA_UFS_DME_OK;
+}
+
+/* Non-poisoning validator for UFS Query Response UPIU (READ FLAG). */
+static inline bool enuma_ufs_validate_query_flag_rsp(
+    uint32_t ocs,
+    const uint8_t *rsp,
+    uint32_t rsp_len,
+    uint8_t expected_tag,
+    uint8_t expected_idn,
+    uint32_t *out_flag_val)
+{
+    if (!rsp || rsp_len < 32u || !out_flag_val) return false;
+    if ((ocs & 0xffu) != 0u) return false;
+    if (rsp[0] != ENUMA_UFS_UPIU_QUERY_RSP) return false;
+    if (rsp[3] != expected_tag) return false;
+    if (rsp[6] != 0u) return false; /* Query Response != SUCCESS */
+    if (rsp[12] != ENUMA_UFS_QUERY_OP_READ_FLAG || rsp[13] != expected_idn) return false;
+    *out_flag_val = (uint32_t)(rsp[23] & 1u);
+    return true;
+}
+
+/* ============================================================================
+ * Wave 2 (#46): True non-blocking async slot lifecycle & OOO completion core
+ * ============================================================================ */
+enum enuma_ufs_async_slot_state {
+    ENUMA_UFS_ASYNC_IDLE      = 0,
+    ENUMA_UFS_ASYNC_SUBMITTED = 1,
+};
+
+typedef void (*enuma_ufs_async_complete_fn)(
+    void *ctx,
+    uint32_t slot,
+    int status,
+    uint64_t actual_bytes,
+    bool quarantine);
+
+struct enuma_ufs_async_slot {
+    uint8_t  state;
+    uint8_t  is_write;
+    uint8_t  lun;
+    uint8_t  dir;
+    uint8_t  opcode;
+    uint8_t  fua;
+    uint8_t  retries;
+    uint8_t  reserved;
+    uint32_t blocks;
+    uint32_t data_bytes;
+    uint64_t lba;
+    uint64_t deadline;
+    void    *dma_buf;
+    void    *req_ctx;
+    enuma_ufs_async_complete_fn complete_fn;
+};
+
+struct enuma_ufs_async_tracker {
+    struct enuma_ufs_async_slot slots[ENUMA_UFS_MAX_SLOTS];
+    uint32_t submitted_mask;
+    uint64_t async_submitted;
+    uint64_t async_completed;
+    uint64_t async_errors;
+    uint32_t async_peak_inflight;
+};
+
+static inline void enuma_ufs_async_tracker_init(struct enuma_ufs_async_tracker *t)
+{
+    if (!t) return;
+    t->submitted_mask = 0u;
+    t->async_submitted = 0u;
+    t->async_completed = 0u;
+    t->async_errors = 0u;
+    t->async_peak_inflight = 0u;
+    for (uint32_t i = 0u; i < ENUMA_UFS_MAX_SLOTS; ++i) {
+        t->slots[i].state = ENUMA_UFS_ASYNC_IDLE;
+        t->slots[i].is_write = 0u;
+        t->slots[i].lun = 0u;
+        t->slots[i].dir = 0u;
+        t->slots[i].opcode = 0u;
+        t->slots[i].fua = 0u;
+        t->slots[i].retries = 0u;
+        t->slots[i].reserved = 0u;
+        t->slots[i].blocks = 0u;
+        t->slots[i].data_bytes = 0u;
+        t->slots[i].lba = 0u;
+        t->slots[i].deadline = 0u;
+        t->slots[i].dma_buf = 0;
+        t->slots[i].req_ctx = 0;
+        t->slots[i].complete_fn = 0;
+    }
+}
+
+static inline uint32_t enuma_ufs_popcount32(uint32_t v)
+{
+    uint32_t c = 0u;
+    while (v) {
+        v &= (v - 1u);
+        ++c;
+    }
+    return c;
+}
+
+static inline bool enuma_ufs_async_submit(
+    struct enuma_ufs_async_tracker *t,
+    uint32_t slot,
+    uint8_t lun,
+    uint8_t dir,
+    uint8_t opcode,
+    bool is_write,
+    bool fua,
+    uint64_t lba,
+    uint32_t blocks,
+    uint32_t data_bytes,
+    uint64_t deadline,
+    void *dma_buf,
+    void *req_ctx,
+    enuma_ufs_async_complete_fn complete_fn)
+{
+    if (!t || slot == 0u || slot >= ENUMA_UFS_MAX_SLOTS || !complete_fn) return false;
+    uint32_t bit = (1u << slot);
+    if ((t->submitted_mask & bit) != 0u || t->slots[slot].state != ENUMA_UFS_ASYNC_IDLE) {
+        return false;
+    }
+    struct enuma_ufs_async_slot *s = &t->slots[slot];
+    s->state = ENUMA_UFS_ASYNC_SUBMITTED;
+    s->is_write = is_write ? 1u : 0u;
+    s->lun = lun;
+    s->dir = dir;
+    s->opcode = opcode;
+    s->fua = fua ? 1u : 0u;
+    s->retries = 0u;
+    s->reserved = 0u;
+    s->blocks = blocks;
+    s->data_bytes = data_bytes;
+    s->lba = lba;
+    s->deadline = deadline;
+    s->dma_buf = dma_buf;
+    s->req_ctx = req_ctx;
+    s->complete_fn = complete_fn;
+
+    t->submitted_mask |= bit;
+    ++t->async_submitted;
+    uint32_t inflight = enuma_ufs_popcount32(t->submitted_mask);
+    if (inflight > t->async_peak_inflight) {
+        t->async_peak_inflight = inflight;
+    }
+    return true;
+}
+
+/*
+ * Partition hardware-completed slots into async vs sync done masks.
+ * Filters out pre-doorbell race bits whose UTRD OCS is still 0x0f (invalid/unwritten).
+ */
+static inline void enuma_ufs_async_isr_split(
+    uint32_t outstanding,
+    uint32_t dbr,
+    uint32_t async_submitted,
+    const uint32_t *slot_ocs,
+    uint32_t *out_async_done,
+    uint32_t *out_sync_done)
+{
+    uint32_t done = enuma_ufs_irq_done_mask(outstanding, dbr);
+    uint32_t async_done = done & async_submitted;
+    uint32_t sync_done = done & ~async_done;
+    if (slot_ocs && async_done) {
+        uint32_t m = async_done;
+        while (m) {
+            uint32_t s = 0u;
+            while (((m >> s) & 1u) == 0u) ++s;
+            m &= ~(1u << s);
+            if ((slot_ocs[s] & 0xffu) == 0x0fu) {
+                async_done &= ~(1u << s);
+            }
+        }
+    }
+    if (out_async_done) *out_async_done = async_done;
+    if (out_sync_done) *out_sync_done = sync_done;
+}
+
+/*
+ * Finalize an async slot and release (or quarantine) it back to `pool` BEFORE
+ * handing the completion callback to the caller, guaranteeing that re-entrant
+ * submissions inside IOStorage::complete never starve or double-own the slot.
+ */
+static inline bool enuma_ufs_async_finish_slot(
+    struct enuma_ufs_async_tracker *t,
+    struct enuma_ufs_slot_pool *pool,
+    uint32_t slot,
+    bool ok,
+    bool quarantine,
+    enuma_ufs_async_complete_fn *out_cb,
+    void **out_ctx)
+{
+    if (!t || !pool || slot == 0u || slot >= ENUMA_UFS_MAX_SLOTS) return false;
+    uint32_t bit = (1u << slot);
+    if ((t->submitted_mask & bit) == 0u || t->slots[slot].state != ENUMA_UFS_ASYNC_SUBMITTED) {
+        return false;
+    }
+    struct enuma_ufs_async_slot *s = &t->slots[slot];
+    bool is_write = (s->is_write != 0u);
+    enuma_ufs_async_complete_fn cb = s->complete_fn;
+    void *ctx = s->req_ctx;
+
+    s->state = ENUMA_UFS_ASYNC_IDLE;
+    s->dma_buf = 0;
+    s->req_ctx = 0;
+    s->complete_fn = 0;
+    t->submitted_mask &= ~bit;
+    ++t->async_completed;
+    if (!ok) ++t->async_errors;
+
+    bool released = quarantine ? enuma_ufs_slot_quarantine(pool, slot, is_write)
+                               : enuma_ufs_slot_free(pool, slot, is_write);
+    if (!released) return false;
+
+    if (out_cb) *out_cb = cb;
+    if (out_ctx) *out_ctx = ctx;
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

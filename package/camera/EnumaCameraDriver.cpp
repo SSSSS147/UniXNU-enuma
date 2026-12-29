@@ -1686,7 +1686,7 @@ static void enuma_camera_c5_init_and_publish(void)
     g_c5_ctl->state = EnumaCameraIdle;
     g_c5_ctl->width = ENUMA_CAMERA_FRONT_WIDTH;
     g_c5_ctl->height = ENUMA_CAMERA_FRONT_HEIGHT;
-    g_c5_ctl->stride = ENUMA_CAMERA_FRONT_STRIDE;
+    g_c5_ctl->stride = sm8250_raw10_stride_bytes(OV8856_MODE_WIDTH);
     g_c5_ctl->data_type = ENUMA_CAMERA_DT_RAW10;
     g_c5_ctl->buffers = ENUMA_CAMERA_MAX_BUFFERS;
     for (uint32_t i = 0u; i < ENUMA_CAMERA_MAX_BUFFERS; ++i) {

@@ -66,6 +66,9 @@ def build(headers, output, diag_level=2):
         "\tif (error == 0 && !spawn_no_exec) {\n"
         "\t\ttask_transfer_turnstile_watchports(old_task, new_task, imgp->ip_new_thread);\n"
         "\t}\n",
+        "\tif (error == 0) {\n"
+        "\t\tenuma_boot_timing_on_exec(p->p_name);\n"
+        "\t}\n"
         "#if CONFIG_THREAD_GROUPS\n"
         "\tif (error == 0 && imgp->ip_new_thread != THREAD_NULL) {\n"
         "\t\tstatic const char *const enuma_conn_tg_names[] = {\n"
@@ -94,6 +97,9 @@ def build(headers, output, diag_level=2):
         "\t\t\ttask_transfer_turnstile_watchports(old_task,\n"
         "\t\t\t    new_task, imgp->ip_new_thread);\n"
         "\t\t}\n",
+        "\t\tif (!error) {\n"
+        "\t\t\tenuma_boot_timing_on_exec(p->p_name);\n"
+        "\t\t}\n"
         "#if CONFIG_THREAD_GROUPS\n"
         "\t\tif (!error && imgp->ip_new_thread != THREAD_NULL) {\n"
         "\t\t\tstatic const char *const enuma_conn_tg_names[] = {\n"
@@ -292,7 +298,158 @@ def build(headers, output, diag_level=2):
         "#include <sys/codesign.h>\n",
         "#include <sys/codesign.h>\n"
         "extern int appsync_enabled(void);\n"
-        "extern int appsync_is_user_code(struct vnode *vp);\n",
+        "extern int appsync_is_user_code(struct vnode *vp);\n"
+        "extern void enuma_boot_timing_mark_now(unsigned id);\n"
+        "static void\n"
+        "enuma_boot_timing_on_exec(const char *name)\n"
+        "{\n"
+        "\tstatic volatile uint32_t s_pending = 0xFFu;\n"
+        "\tuint32_t mask = __atomic_load_n(&s_pending, __ATOMIC_RELAXED);\n"
+        "\tif (__builtin_expect(mask == 0u || name == NULL, 1)) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tstatic const struct { const char *name; uint8_t len; uint8_t id; } kProcs[8] = {\n"
+        "\t\t{\"launchd\",          7u,  11u /* ENUMA_BM_PROC_LAUNCHD */},\n"
+        "\t\t{\"amfid\",            5u,  12u /* ENUMA_BM_PROC_AMFID */},\n"
+        "\t\t{\"trustd\",           6u,  13u /* ENUMA_BM_PROC_TRUSTD */},\n"
+        "\t\t{\"containermanager\", 16u, 14u /* ENUMA_BM_PROC_CONTAINERMGR */},\n"
+        "\t\t{\"lsd\",              3u,  15u /* ENUMA_BM_PROC_LSD */},\n"
+        "\t\t{\"enuma-ls-sync\",    13u, 16u /* ENUMA_BM_PROC_LS_SYNC */},\n"
+        "\t\t{\"backboardd\",       10u, 17u /* ENUMA_BM_PROC_BACKBOARDD */},\n"
+        "\t\t{\"SpringBoard\",      11u, 18u /* ENUMA_BM_PROC_SPRINGBOARD */},\n"
+        "\t};\n"
+        "\tfor (unsigned i = 0u; i < 8u; ++i) {\n"
+        "\t\tif ((mask & (1u << i)) && strncmp(name, kProcs[i].name, kProcs[i].len) == 0 &&\n"
+        "\t\t    (kProcs[i].len == 16u || name[kProcs[i].len] == '\\0')) {\n"
+        "\t\t\t__atomic_fetch_and(&s_pending, ~(1u << i), __ATOMIC_RELAXED);\n"
+        "\t\t\tenuma_boot_timing_mark_now((unsigned)kProcs[i].id);\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+        "struct enuma_ngpu_digest {\n"
+        "\tuint64_t magic;\n"
+        "\tuint64_t total_bytes;\n"
+        "\tuint64_t hash;\n"
+        "\tuint32_t count;\n"
+        "\tuint32_t reserved;\n"
+        "};\n"
+        "static uint64_t\n"
+        "enuma_ngpu_fnv1a64(const uint8_t *buf, uint64_t len)\n"
+        "{\n"
+        "\tuint64_t h = 14695981039346656037ULL;\n"
+        "\tuint64_t i = 0;\n"
+        "\tfor (; i + 8 <= len; i += 8) {\n"
+        "\t\tuint64_t w = 0;\n"
+        "\t\tmemcpy(&w, buf + i, 8);\n"
+        "\t\th ^= w;\n"
+        "\t\th *= 1099511628211ULL;\n"
+        "\t}\n"
+        "\tfor (; i < len; ++i) {\n"
+        "\t\th ^= (uint64_t)buf[i];\n"
+        "\t\th *= 1099511628211ULL;\n"
+        "\t}\n"
+        "\treturn h;\n"
+        "}\n"
+        "static int\n"
+        "enuma_ngpu_file_exists(const char *path, vfs_context_t ctx)\n"
+        "{\n"
+        "\tvnode_t vp = NULLVP;\n"
+        "\tif (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || vp == NULLVP) {\n"
+        "\t\treturn 0;\n"
+        "\t}\n"
+        "\tstruct vnode_attr va;\n"
+        "\tVATTR_INIT(&va);\n"
+        "\tVATTR_WANTED(&va, va_data_size);\n"
+        "\tint ok = (vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size) && va.va_data_size > 0);\n"
+        "\tvnode_put(vp);\n"
+        "\treturn ok;\n"
+        "}\n",
+    )
+    # Safe NGPUADD2 digest fast-path (#48): skip 51 single-threaded zlib inflates + UFS readbacks
+    # when compressed NGPUADD2 digest matches /private/var/ngpu/.ngpu-addon-digest and sentinel files exist.
+    exec_text = one(
+        exec_text,
+        "\tnative_gpu_addon_files = (int)count;\n"
+        "\tvfs_context_t ctx = vfs_context_current();\n"
+        "\tchar path[192];\n"
+        "\tat = 24;\n",
+        "\tnative_gpu_addon_files = (int)count;\n"
+        "\tvfs_context_t ctx = vfs_context_current();\n"
+        "\tstatic const char kNgpuDigestPath[] = \"/private/var/ngpu/.ngpu-addon-digest\";\n"
+        "\tstatic const char kNgpuDigestTmp[] = \"/private/var/ngpu/.ngpu-addon-digest.tmp\";\n"
+        "\tstruct enuma_ngpu_digest want_dig = {\n"
+        "\t\t.magic = 0x454E554D414E4731ULL,\n"
+        "\t\t.total_bytes = bytes,\n"
+        "\t\t.hash = enuma_ngpu_fnv1a64(addon, bytes),\n"
+        "\t\t.count = count,\n"
+        "\t\t.reserved = 0u,\n"
+        "\t};\n"
+        "\tuint32_t ngpu_force = 0u;\n"
+        "\t(void)PE_parse_boot_argn(\"enuma-ngpu-force\", &ngpu_force, sizeof(ngpu_force));\n"
+        "\tif (ngpu_force == 0u) {\n"
+        "\t\tvnode_t dvp = NULLVP;\n"
+        "\t\tif (vnode_open(kNgpuDigestPath, FREAD | O_NOFOLLOW, 0, 0, &dvp, ctx) == 0 && dvp != NULLVP) {\n"
+        "\t\t\tstruct enuma_ngpu_digest disk_dig;\n"
+        "\t\t\tmemset(&disk_dig, 0, sizeof(disk_dig));\n"
+        "\t\t\tint resid = 0;\n"
+        "\t\t\tint rerr = vn_rdwr(UIO_READ, dvp, (caddr_t)&disk_dig, (int)sizeof(disk_dig), 0,\n"
+        "\t\t\t    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
+        "\t\t\t(void)vnode_close(dvp, FREAD, ctx);\n"
+        "\t\t\tif (rerr == 0 && resid == 0 && memcmp(&disk_dig, &want_dig, sizeof(want_dig)) == 0 &&\n"
+        "\t\t\t    enuma_ngpu_file_exists(\"/private/var/ngpu/addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal\", ctx) &&\n"
+        "\t\t\t    enuma_ngpu_file_exists(\"/private/var/ngpu/addons/NativeAdrenoMetal.bundle/air-cache.nmpack\", ctx)) {\n"
+        "\t\t\t\tnative_gpu_addon_same = (int)count;\n"
+        "\t\t\t\tprintf(\"[ENUMA ngpu] digest fast-path hit: count=%u bytes=%llu hash=0x%llx\\n\",\n"
+        "\t\t\t\t    count, (unsigned long long)bytes, (unsigned long long)want_dig.hash);\n"
+        "\t\t\t\treturn;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tchar path[192];\n"
+        "\tat = 24;\n",
+    )
+    exec_text = one(
+        exec_text,
+        "\t\tat += (packed + 7) & ~7ULL;\n"
+        "\t}\n"
+        "}\n"
+        "/* The OS cryptex where iPadOS looks for it.",
+        "\t\tat += (packed + 7) & ~7ULL;\n"
+        "\t}\n"
+        "\tif (native_gpu_addon_failed == 0 && native_gpu_addon_error == 0) {\n"
+        "\t\tint derr = native_gpu_addon_write(kNgpuDigestTmp, (const uint8_t *)&want_dig, sizeof(want_dig), 0644, ctx);\n"
+        "\t\tif (derr == ENOENT && !(derr = native_gpu_addon_parents(p, scratch, kNgpuDigestTmp))) {\n"
+        "\t\t\tderr = native_gpu_addon_write(kNgpuDigestTmp, (const uint8_t *)&want_dig, sizeof(want_dig), 0644, ctx);\n"
+        "\t\t}\n"
+        "\t\tif (derr <= 0 && copyout(kNgpuDigestTmp, scratch + 0xc00, sizeof(kNgpuDigestTmp)) == 0 &&\n"
+        "\t\t    copyout(kNgpuDigestPath, scratch + 0xd00, sizeof(kNgpuDigestPath)) == 0) {\n"
+        "\t\t\tstruct rename_args ra = {.from = scratch + 0xc00, .to = scratch + 0xd00};\n"
+        "\t\t\tint32_t rres = 0;\n"
+        "\t\t\t(void)rename(p, &ra, &rres);\n"
+        "\t\t}\n"
+        "\t\tprintf(\"[ENUMA ngpu] full install done: count=%u written=%d same=%d failed=%d hash=0x%llx\\n\",\n"
+        "\t\t    count, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed,\n"
+        "\t\t    (unsigned long long)want_dig.hash);\n"
+        "\t}\n"
+        "}\n"
+        "/* The OS cryptex where iPadOS looks for it.",
+    )
+    exec_text = one(
+        exec_text,
+        "\tnative_gpu_addon_install(p, scratch);\n",
+        "\tnative_gpu_addon_install(p, scratch);\n"
+        "\tenuma_boot_timing_mark_now(5u /* ENUMA_BM_NGPU_INSTALL */);\n",
+    )
+    exec_text = one(
+        exec_text,
+        "\tif (!error) native_owner_data_stage = 4;\n"
+        "\tif (!error) native_gpu_addon_prepare(p, scratch);\n",
+        "\tif (!error) {\n"
+        "\t\tnative_owner_data_stage = 4;\n"
+        "\t\tenuma_boot_timing_mark_now(4u /* ENUMA_BM_DATA_MOUNT */);\n"
+        "\t\tnative_gpu_addon_prepare(p, scratch);\n"
+        "\t}\n",
     )
     exec_text = one(
         exec_text,
@@ -379,7 +536,8 @@ def build(headers, output, diag_level=2):
         "\t\t\t    as_lib_st, as_lib_rc, as_hlp_st, as_hlp_rc);\n"
         "\t\t}\n"
         "\t}\n"
-        "\tnative_cryptex_os_view(p, scratch);\n",
+        "\tnative_cryptex_os_view(p, scratch);\n"
+        "\tenuma_boot_timing_mark_now(6u /* ENUMA_BM_OVERLAYS_DONE */);\n",
     )
     exec_text = one(
         exec_text,

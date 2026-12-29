@@ -20,8 +20,8 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 | --- | --- | --- |
 | Boot / UEFI / SMP | `device-verified` | `uefi-enuma` + `DarwinBoot`, 8-core SMP, PSCI idle/sleep/wake, `Ramoops` `ULOG` snapshot |
 | Display (DPU 6.0) | `device-verified` | `1600×2560` @ 120 Hz zero-copy DPU direct scan + UBWC 4.0, adaptive refresh, KTZ8866 backlight |
-| GPU (Adreno 650) | `device-verified` | `NativeMetal` (`feat/enuma-a650`), UBWC 4.0 rotated twin (`~119 fps` home/CC), LLCC + IFPC, 7,645 precompiled `.metallib` entries |
-| Storage (UFS 3.1) | `device-verified` | Persistent `userdata` root, 31-slot zero-copy concurrent queue (`zc`, `sense=0x0`) |
+| GPU (Adreno 650) | `device-verified` | `NativeMetal` (`feat/enuma-a650 @ edba70a`), UBWC 4.0 rotated twin (`~119 fps` home/CC), `pso-v2` disk cache, LLCC + IFPC, 7,642 precompiled `.metallib` entries |
+| Storage (UFS 3.1) | `device-verified` | Persistent `userdata` root, HS-Gear3 ×2 (`mask=0x1f`), 31-slot non-blocking async read/write queue (`err=0`, `sense=0x0`, `irq/op<=0.95`) |
 | Input (Touch / Buttons) | `device-verified` | Novatek NT36523 (`INTID 585` PDC IRQ), volume/power keys (SPMI v5 PIC `INTID 513`) |
 | Sensors / Orientation | `device-verified` | SLPI/SSC (`INTID 261`), accel/gyro/auto-rotate (`'ashd'`), AMS TCS3701 proximity/ALS |
 | Wi-Fi & Bluetooth | `device-verified` | QCA6390 Wi-Fi (40 MiB O(1) slab, ~350–410 Mbps TCP), QCA6390 BT + AirPods audio |
@@ -39,7 +39,7 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 
 ## Quick Verification & Build
 ```bash
-# Host C11 ASan+UBSan unit tests (21 suites, zero proprietary files)
+# Host C11 ASan+UBSan unit tests (25 suites, zero proprietary files)
 bash scripts/run_host_c_tests.sh
 
 # Official UniXNU porting record check

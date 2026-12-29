@@ -223,11 +223,23 @@ enuma_panic_fastboot_reboot(void)
 def stage_panic_fastboot(text):
     decl_anchor = "void\nPE_init_platform(boolean_t vm_initialized, void *args)\n{"
     init_anchor = "\t} else {\n\t\tpe_arm_init_interrupts(args);\n\t\tpe_arm_init_debug(args);\n\t}"
+    iokit_anchor = "\tPE_init_printf(TRUE);\n"
     if text.count(decl_anchor) != 1:
         raise ValueError("PE_init_platform anchor differs in pe_init.c")
     if text.count(init_anchor) != 1:
         raise ValueError("vm_initialized branch anchor differs in pe_init.c")
+    if text.count(iokit_anchor) != 1:
+        raise ValueError("PE_init_iokit anchor differs in pe_init.c")
     text = text.replace(decl_anchor, PANIC_FASTBOOT_HELPERS + decl_anchor, 1)
+    text = text.replace(
+        iokit_anchor,
+        "\tPE_init_printf(TRUE);\n"
+        "\t{\n"
+        "\t\textern void enuma_boot_timing_mark_now(unsigned id);\n"
+        "\t\tenuma_boot_timing_mark_now(0u /* ENUMA_BM_PE_INIT */);\n"
+        "\t}\n",
+        1,
+    )
     return text.replace(
         init_anchor,
         "\t} else {\n\t\tpe_arm_init_interrupts(args);\n\t\tpe_arm_init_debug(args);\n\t\tenuma_panic_fastboot_init();\n\t}",

@@ -285,6 +285,327 @@ static void test_utriacr_and_irq_bypass(void)
     printf("PASS test_utriacr_and_irq_bypass\n");
 }
 
+struct mock_dme_hw {
+    uint32_t hcs;
+    uint32_t hce;
+    uint32_t is_reg;
+    uint32_t arg1;
+    uint32_t arg2;
+    uint32_t arg3;
+    uint32_t uiccmd;
+    uint32_t ready_after;
+    uint32_t hcs_reads;
+    uint32_t hce_reads;
+    uint32_t uccs_after;
+    uint32_t is_reads_after_cmd;
+    uint32_t barriers;
+    uint32_t delays;
+    uint32_t reply_res;
+    uint32_t reply_val;
+    bool     cmd_issued;
+    bool     cleared_stale_uccs_before_cmd;
+    bool     cleared_uccs_after_cmd;
+};
+
+static uint32_t mock_dme_read32(void *ctx, uint32_t reg)
+{
+    struct mock_dme_hw *hw = (struct mock_dme_hw *)ctx;
+    switch (reg) {
+    case ENUMA_UFS_REG_HCS:
+        ++hw->hcs_reads;
+        if (hw->hcs_reads >= hw->ready_after) {
+            hw->hcs |= ENUMA_UFS_HCS_UCRDY;
+        }
+        return hw->hcs;
+    case ENUMA_UFS_REG_HCE:
+        ++hw->hce_reads;
+        return hw->hce;
+    case ENUMA_UFS_REG_IS:
+        if (hw->cmd_issued) {
+            ++hw->is_reads_after_cmd;
+            if (hw->uccs_after != 0u && hw->is_reads_after_cmd >= hw->uccs_after) {
+                hw->is_reg |= ENUMA_UFS_IS_UCCS;
+                hw->arg2 = hw->reply_res;
+                hw->arg3 = hw->reply_val;
+            }
+        }
+        return hw->is_reg;
+    case ENUMA_UFS_REG_UICCMDARG1: return hw->arg1;
+    case ENUMA_UFS_REG_UICCMDARG2: return hw->arg2;
+    case ENUMA_UFS_REG_UICCMDARG3: return hw->arg3;
+    default: return 0u;
+    }
+}
+
+static void mock_dme_write32(void *ctx, uint32_t reg, uint32_t val)
+{
+    struct mock_dme_hw *hw = (struct mock_dme_hw *)ctx;
+    switch (reg) {
+    case ENUMA_UFS_REG_IS:
+        if (val & ENUMA_UFS_IS_UCCS) {
+            hw->is_reg &= ~ENUMA_UFS_IS_UCCS;
+            if (!hw->cmd_issued) hw->cleared_stale_uccs_before_cmd = true;
+            else hw->cleared_uccs_after_cmd = true;
+        }
+        break;
+    case ENUMA_UFS_REG_UICCMDARG1: hw->arg1 = val; break;
+    case ENUMA_UFS_REG_UICCMDARG2: hw->arg2 = val; break;
+    case ENUMA_UFS_REG_UICCMDARG3: hw->arg3 = val; break;
+    case ENUMA_UFS_REG_UICCMD:
+        assert(hw->cleared_stale_uccs_before_cmd);
+        assert(hw->barriers > 0u);
+        assert((hw->is_reg & ENUMA_UFS_IS_UCCS) == 0u);
+        hw->uiccmd = val;
+        hw->cmd_issued = true;
+        break;
+    default: break;
+    }
+}
+
+static void mock_dme_barrier(void *ctx)
+{
+    struct mock_dme_hw *hw = (struct mock_dme_hw *)ctx;
+    ++hw->barriers;
+}
+
+static void mock_dme_delay(void *ctx, uint32_t us)
+{
+    struct mock_dme_hw *hw = (struct mock_dme_hw *)ctx;
+    (void)us;
+    ++hw->delays;
+}
+
+static void test_dme_get_and_query_flag(void)
+{
+    const struct enuma_ufs_mmio_ops ops = {
+        mock_dme_read32,
+        mock_dme_write32,
+        mock_dme_barrier,
+        mock_dme_delay,
+    };
+
+    /* Verify HCS (0x30) is polled, HCE (0x34) is NEVER read, stale IS.UCCS cleared before cmd */
+    struct mock_dme_hw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.hce = 1u; /* HCE bit 0 set, bit 3 clear -- old bug read 0x34 and always failed! */
+    hw.is_reg = ENUMA_UFS_IS_UCCS; /* stale UCCS set before command */
+    hw.ready_after = 3u;           /* HCS.UCRDY asserts on 3rd poll */
+    hw.uccs_after = 2u;            /* IS.UCCS asserts on 2nd poll after UICCMD */
+    hw.reply_res = 0u;
+    hw.reply_val = 4u;             /* HS-G4 */
+
+    uint32_t val = 0u, res = 99u;
+    assert(enuma_ufs_dme_get(&ops, &hw, ENUMA_UFS_MIB_PA_TX_GEAR, 0u, 10u, 10u, 10u, &val, &res) ==
+           ENUMA_UFS_DME_OK);
+    assert(val == 4u && res == 0u);
+    assert(hw.hce_reads == 0u);
+    assert(hw.hcs_reads == 3u);
+    assert(hw.arg1 == ((uint32_t)ENUMA_UFS_MIB_PA_TX_GEAR << 16));
+    assert(hw.uiccmd == ENUMA_UFS_UIC_DME_GET);
+    assert(hw.cleared_stale_uccs_before_cmd);
+    assert(hw.cleared_uccs_after_cmd);
+    assert((hw.is_reg & ENUMA_UFS_IS_UCCS) == 0u);
+
+    /* Non-zero ConfigResultCode returns ERR_RESULT and still clears IS.UCCS */
+    memset(&hw, 0, sizeof(hw));
+    hw.ready_after = 1u;
+    hw.uccs_after = 1u;
+    hw.reply_res = 0x01u; /* INVALID_MIB_ATTRIBUTE */
+    hw.reply_val = 0xdeadbeefu;
+    val = 0x1234u;
+    assert(enuma_ufs_dme_get(&ops, &hw, ENUMA_UFS_MIB_PA_RX_GEAR, 0u, 5u, 5u, 10u, &val, &res) ==
+           ENUMA_UFS_DME_ERR_RESULT);
+    assert(res == 0x01u && val == 0x1234u && hw.cleared_uccs_after_cmd);
+
+    /* HCS.UCRDY timeout -> ERR_NOT_READY without issuing UICCMD */
+    memset(&hw, 0, sizeof(hw));
+    hw.ready_after = 99u;
+    assert(enuma_ufs_dme_get(&ops, &hw, ENUMA_UFS_MIB_PA_HS_SERIES, 0u, 4u, 5u, 10u, &val, &res) ==
+           ENUMA_UFS_DME_ERR_NOT_READY);
+    assert(!hw.cmd_issued && hw.hce_reads == 0u);
+
+    /* IS.UCCS timeout -> ERR_TIMEOUT */
+    memset(&hw, 0, sizeof(hw));
+    hw.ready_after = 1u;
+    hw.uccs_after = 0u; /* never completes */
+    assert(enuma_ufs_dme_get(&ops, &hw, ENUMA_UFS_MIB_PA_ACTIVE_TX_LANES, 0u, 4u, 5u, 10u, &val, &res) ==
+           ENUMA_UFS_DME_ERR_TIMEOUT);
+    assert(hw.cmd_issued);
+
+    /* UFS 3.1 Query Read Flag (fWriteBoosterEn = 0x0E) validator */
+    uint8_t qrsp[64];
+    memset(qrsp, 0, sizeof(qrsp));
+    qrsp[0] = ENUMA_UFS_UPIU_QUERY_RSP;
+    qrsp[3] = 1u;
+    qrsp[6] = 0u; /* SUCCESS */
+    qrsp[12] = ENUMA_UFS_QUERY_OP_READ_FLAG;
+    qrsp[13] = ENUMA_UFS_FLAG_WRITE_BOOSTER_EN;
+    qrsp[23] = 1u;
+    uint32_t wb = 0u;
+    assert(enuma_ufs_validate_query_flag_rsp(0u, qrsp, sizeof(qrsp), 1u, ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, &wb));
+    assert(wb == 1u);
+    qrsp[23] = 0u;
+    assert(enuma_ufs_validate_query_flag_rsp(0u, qrsp, sizeof(qrsp), 1u, ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, &wb));
+    assert(wb == 0u);
+    /* Unsupported flag (Query Response 0xF9) rejected cleanly */
+    qrsp[6] = 0xf9u;
+    assert(!enuma_ufs_validate_query_flag_rsp(0u, qrsp, sizeof(qrsp), 1u, ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, &wb));
+    qrsp[6] = 0u;
+    assert(!enuma_ufs_validate_query_flag_rsp(0x0fu, qrsp, sizeof(qrsp), 1u, ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, &wb));
+
+    printf("PASS test_dme_get_and_query_flag\n");
+}
+
+struct mock_async_req {
+    uint32_t id;
+    int      buf_ref;
+    int      dev_ref;
+    int      completed;
+    int      status;
+    uint64_t actual_bytes;
+    bool     reenter_submit;
+    struct enuma_ufs_slot_pool *pool;
+    struct enuma_ufs_async_tracker *tracker;
+    uint32_t reentered_slot;
+};
+
+static uint32_t g_mock_complete_order[16];
+static uint32_t g_mock_complete_count = 0u;
+
+static void mock_async_complete_cb(void *ctx, uint32_t slot, int status,
+                                   uint64_t actual_bytes, bool quarantine)
+{
+    struct mock_async_req *r = (struct mock_async_req *)ctx;
+    /* Invariant: slot MUST already be released (or quarantined) in pool BEFORE callback runs! */
+    uint32_t bit = (1u << slot);
+    if (quarantine) {
+        assert((r->pool->quarantined_mask & bit) != 0u);
+        assert((r->pool->valid_mask & bit) == 0u);
+    } else {
+        assert((r->pool->free_mask & bit) != 0u);
+    }
+    assert((r->tracker->submitted_mask & bit) == 0u);
+
+    r->completed += 1;
+    r->status = status;
+    r->actual_bytes = actual_bytes;
+    g_mock_complete_order[g_mock_complete_count++] = r->id;
+
+    /* Simulate IOStorage::complete -> buffer->release() & self->release() */
+    r->buf_ref -= 1;
+    r->dev_ref -= 1;
+    assert(r->buf_ref == 0 && r->dev_ref == 0);
+
+    /* Test re-entrant submission directly from inside IOStorage::complete callback */
+    if (r->reenter_submit) {
+        uint32_t ns = enuma_ufs_slot_try_take(r->pool, false);
+        assert(ns >= 1u && ns <= 31u);
+        r->reentered_slot = ns;
+    }
+}
+
+static void test_async_ooo_completion_and_invariants(void)
+{
+    struct enuma_ufs_slot_pool pool;
+    struct enuma_ufs_async_tracker tracker;
+    enuma_ufs_slot_pool_init(&pool, 32u);
+    enuma_ufs_async_tracker_init(&tracker);
+    g_mock_complete_count = 0u;
+
+    /* Submit 4 async reads + 2 async writes + 1 concurrent sync slot */
+    struct mock_async_req reqs[6];
+    uint32_t slots[6];
+    uint32_t outstanding = 0u;
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        bool is_w = (i >= 4u);
+        slots[i] = enuma_ufs_slot_try_take(&pool, is_w);
+        assert(slots[i] >= 1u && slots[i] <= 31u);
+        memset(&reqs[i], 0, sizeof(reqs[i]));
+        reqs[i].id = i + 1u;
+        reqs[i].buf_ref = 1;
+        reqs[i].dev_ref = 1;
+        reqs[i].pool = &pool;
+        reqs[i].tracker = &tracker;
+        reqs[i].reenter_submit = (i == 2u); /* req #3 re-enters pool inside callback */
+        assert(enuma_ufs_async_submit(&tracker, slots[i], 0u,
+                                      is_w ? ENUMA_UFS_DIR_WRITE : ENUMA_UFS_DIR_READ,
+                                      is_w ? 0x2Au : 0x28u, is_w, is_w,
+                                      100u + i, 2u, 8192u, 1000u,
+                                      (void *)(uintptr_t)(0x10000u + i * 4096u),
+                                      &reqs[i], mock_async_complete_cb));
+        outstanding |= (1u << slots[i]);
+    }
+    /* Duplicate submit on an active slot must fail */
+    assert(!enuma_ufs_async_submit(&tracker, slots[0], 0u, ENUMA_UFS_DIR_READ, 0x28u,
+                                   false, false, 0u, 1u, 4096u, 1000u, 0, &reqs[0],
+                                   mock_async_complete_cb));
+    assert(tracker.async_submitted == 6u);
+    assert(tracker.async_peak_inflight == 6u);
+
+    /* Concurrent sync slot */
+    uint32_t sync_slot = enuma_ufs_slot_try_take(&pool, false);
+    assert(sync_slot >= 1u && sync_slot <= 31u);
+    outstanding |= (1u << sync_slot);
+
+    /* Simulate ISR: OOO completion of reqs[4] (write), reqs[2] (read), sync_slot,
+     * PLUS pre-doorbell race on reqs[5] (bit clear in DBR but OCS still 0x0f!). */
+    uint32_t slot_ocs[ENUMA_UFS_MAX_SLOTS];
+    for (uint32_t i = 0u; i < ENUMA_UFS_MAX_SLOTS; ++i) slot_ocs[i] = 0x0fu;
+    slot_ocs[slots[4]] = 0x00u;
+    slot_ocs[slots[2]] = 0x00u;
+    slot_ocs[sync_slot] = 0x00u;
+    /* slots[5] intentionally left at 0x0f to verify pre-doorbell guard */
+    uint32_t dbr = outstanding & ~((1u << slots[4]) | (1u << slots[2]) | (1u << slots[5]) | (1u << sync_slot));
+    uint32_t async_done = 0u, sync_done = 0u;
+    enuma_ufs_async_isr_split(outstanding, dbr, tracker.submitted_mask, slot_ocs, &async_done, &sync_done);
+    assert(async_done == ((1u << slots[4]) | (1u << slots[2])));
+    assert(sync_done == (1u << sync_slot));
+    outstanding &= ~(async_done | sync_done);
+    assert(enuma_ufs_slot_free(&pool, sync_slot, false));
+
+    /* Drain reqs[4] and reqs[2] out of order */
+    uint32_t ooo_first[2] = { slots[4], slots[2] };
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        enuma_ufs_async_complete_fn cb = 0;
+        void *ctx = 0;
+        assert(enuma_ufs_async_finish_slot(&tracker, &pool, ooo_first[k], true, false, &cb, &ctx));
+        assert(cb != 0 && ctx != 0);
+        cb(ctx, ooo_first[k], 0, 8192u, false);
+    }
+    /* Double finish on already-completed slot must fail */
+    assert(!enuma_ufs_async_finish_slot(&tracker, &pool, slots[4], true, false, 0, 0));
+    /* Re-entrant submit inside reqs[2] callback succeeded; free it now */
+    assert(reqs[2].reentered_slot >= 1u && reqs[2].reentered_slot <= 31u);
+    assert(enuma_ufs_slot_free(&pool, reqs[2].reentered_slot, false));
+
+    /* Complete remaining slots: reqs[0] ok, reqs[1] error+quarantine, reqs[3] ok, reqs[5] ok */
+    uint32_t rest[4] = { slots[5], slots[1], slots[3], slots[0] };
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        bool is_err = (rest[k] == slots[1]);
+        enuma_ufs_async_complete_fn cb = 0;
+        void *ctx = 0;
+        assert(enuma_ufs_async_finish_slot(&tracker, &pool, rest[k], !is_err, is_err, &cb, &ctx));
+        cb(ctx, rest[k], is_err ? -1 : 0, is_err ? 0u : 8192u, is_err);
+    }
+
+    assert(g_mock_complete_count == 6u);
+    assert(g_mock_complete_order[0] == 5u && g_mock_complete_order[1] == 3u &&
+           g_mock_complete_order[2] == 6u && g_mock_complete_order[3] == 2u &&
+           g_mock_complete_order[4] == 4u && g_mock_complete_order[5] == 1u);
+    assert(tracker.submitted_mask == 0u);
+    assert(tracker.async_completed == 6u);
+    assert(tracker.async_errors == 1u);
+    assert(pool.busy_count == 0u && pool.write_inflight == 0u);
+    assert(pool.quarantined_mask == (1u << slots[1]));
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        assert(reqs[i].completed == 1 && reqs[i].buf_ref == 0 && reqs[i].dev_ref == 0);
+        if (i == 1u) assert(reqs[i].status == -1 && reqs[i].actual_bytes == 0u);
+        else assert(reqs[i].status == 0 && reqs[i].actual_bytes == 8192u);
+    }
+
+    printf("PASS test_async_ooo_completion_and_invariants\n");
+}
+
 int main(void)
 {
     test_prdt_packing();
@@ -295,6 +616,8 @@ int main(void)
     test_validate_response();
     test_scsi_retry();
     test_utriacr_and_irq_bypass();
+    test_dme_get_and_query_flag();
+    test_async_ooo_completion_and_invariants();
     printf("ALL UFS QUEUE TESTS PASS\n");
     return 0;
 }

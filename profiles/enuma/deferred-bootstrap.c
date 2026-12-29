@@ -35,3 +35,9 @@ __attribute__((noreturn)) int enuma_torch_set(int level)
     (void)level;
     __builtin_trap();
 }
+
+__attribute__((noreturn)) void enuma_boot_timing_mark_now(unsigned id)
+{
+    (void)id;
+    __builtin_trap();
+}
