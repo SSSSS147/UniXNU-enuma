@@ -39,6 +39,7 @@ run_test test_audio package/audio/test_audio.c package/audio/BoleroTxMacro.c pac
 run_test test_baseband package/baseband/test_baseband.c package/baseband/Sm8250Pcie2Modem.c package/baseband/Sdx55Mhi.c package/baseband/Sdx55Rmtfs.c -Ipackage/baseband
 run_test test_bt package/bluetooth/test_bt.c -Ipackage/bluetooth
 run_test test_camera package/camera/test_camera.c package/camera/EnumaCameraSensor.c package/camera/Pm8008Regulator.c package/camera/Sm8250Camss.c -Ipackage/camera
+run_test test_ubwc_slots package/display/test_ubwc_slots.c -Ipackage/display
 run_test test_wechat_tramp4k package/compat/test_wechat_tramp4k.c -Ipackage/compat
 run_test test_a650_hw_init package/gpu/test_a650_hw_init.c package/gpu/EnumaA650HwInit.c -Ipackage/gpu
 run_test test_a650_zap package/gpu/test_a650_zap.c package/gpu/EnumaA650Zap.c -Ipackage/gpu

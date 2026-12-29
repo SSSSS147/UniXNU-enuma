@@ -121,10 +121,17 @@ components = ["ArmDTPlatform"]
 inputs = ["MDSS DPU 6.0", "KTZ8866 backlight", "Venus 5.x HW decode", "PM8008 + OV8856/OV50C40"]
 configuration = ["1600x2560 @ 120 Hz", "UBWC 4.0 direct scan", "adaptive 60/30 Hz idle drop", "vt-direct=1", "enuma-camera=2"]
 procedure = ["Drive DPU 6.0 zero-copy direct scan with UBWC 4.0, KTZ8866 PWM/I2C backlight, Venus WC/NC HFI queues with broadcast dc civac, and Camera Phase 1/2 RAW10 capture."]
-findings = ["Zero DPU misses (mfail=0, fmt0/fmt1=0xfa0000); cold-start Bilibili HD plays 900/900 frames at 30 fps with zero green frames; Camera Phase 2 captures real OV8856 RAW10 frames (pkts=1234, ecc=0, crc=0, bytes=2467008, fsr=0x0); Camera C5 EnumaCamera IOUserClient and C6 enuma-camerad CMIOExtension are connected by mediaserverd on device (r0=0x1f).", "Wave 3 C7 enuma_cam_hook.dylib verified on unlocked device: CAM_C5 svc=1 ops=0x01020002 st=0 seq=0 r0..3=0x1f,0x0,0x0,0x0 r4..7=0x23,0x0,0x0,0x1 (IOServiceOpen rc=0, BWFigCaptureDeviceVendor loaded, _handleCMIOExtensionDevicesChangedNotification: hooked)."]
+findings = ["Zero DPU misses (mfail=0, fmt0/fmt1=0xfa0000); cold-start Bilibili HD plays 900/900 frames at 30 fps with zero green frames; Camera Phase 2 captures real OV8856 RAW10 frames (pkts=1234, ecc=0, crc=0, bytes=2467008, fsr=0x0); Camera C5 EnumaCamera IOUserClient and C6 enuma-camerad CMIOExtension are connected by mediaserverd on device (r0=0x1f).", "Wave 3 C7 enuma_cam_hook.dylib verified on unlocked device: CAM_C5 svc=1 ops=0x01020002 st=0 seq=0 r0..3=0x1f,0x0,0x0,0x0 r4..7=0x23,0x0,0x0,0x1 (IOServiceOpen rc=0, BWFigCaptureDeviceVendor loaded, _handleCMIOExtensionDevicesChangedNotification: hooked).", "Wave 1 (#52) fixed lock/unlock 120 Hz Apple Logo flicker via idempotent enumaUbwcStore, native_adreno_ensure_ubwc_companion, slot eviction cleanup, and clearBootFramebufferOnce (25/25 host C tests ASan+UBSan PASS; 5x lock/unlock + 12 home swipes keep map=6, boot=2, all 3 slots +0x14000 UBWC offset, mfail=0, GPU_REC n=0, CRASH=2)."]
 completion = ["120 Hz display, backlight sleep/wake, H.264/HEVC HW decode, Camera Phase 1/2 capture, and C5/C6 CMIOExtension registration all verified on device."]
 limits = ["C7 Camera.app built-in device binding/photo save and 60fps/4K60 user video acceptance remain open in ISSUES.md."]
 next_action = ["Investigate _updateCMIOExtensionDevices and cs_getBackingsForBuiltInAndExternalCameras on 21H461 for Camera.app built-in front camera binding (#22)."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/wave1-display-flicker-landscape-20261229-observation.md"
+command = "COM4 dpu (5x lock/unlock + 12 home swipes)"
+revision = "62fd2a6652eda42ac10b6b94d1cf05dcadecb417"
+result = "flips 411->1457, map=6, boot=2, slots 0xca014000/0xcc014000/0xce014000 (+0x14000 UBWC), fmt0/fmt1=0xfa0000, mfail=0, GPU_REC n=0, CRASH=2."
 
 [[area.evidence]]
 kind = "device"
@@ -165,13 +172,20 @@ id = "gpu"
 status = "device-verified"
 paths = ["package/gpu/*"]
 components = ["ArmDTPlatform"]
-inputs = ["Adreno 650", "wh1stl3/NativeMetal feat/enuma-a650 @ aebaa40", "7,642 precompiled air-cache.nmpack entries (fmt_ver=13, cabi_ver=6, chip_id=0x06050002)"]
+inputs = ["Adreno 650", "wh1stl3/NativeMetal feat/enuma-a650 @ 4f24e00", "7,642 precompiled air-cache.nmpack entries (fmt_ver=13, cabi_ver=6, chip_id=0x06050002)"]
 configuration = ["GPU LLCC mode=2", "GPU IFPC en=0 fto=0", "gpu-owned-coherent=1", "gpu-bo-contig=64", "UBWC 4.0 rotated logical twin", "BO_MEM ledger"]
 procedure = ["Initialize Adreno 650 via ZAP/GMU, run zero-Vulkan NativeMetal frontend with UBWC 4.0 scanout twins and precompiled shader cache."]
-findings = ["Unlocked 2560x1600 home/CC hits 119.9 fps (p50=8.33 ms, j16=0, j33=0) landscape and 118.3 fps portrait; GPU_REC=0, fsr=0x400, idle drops to lvl=1, BO_MEM live=38M.", "NativeMetal 6fef6f2 restores TPL1 {Z,X,Y,ONE} swizzle for 2-plane YCbCr 420v/420f/P010 (MTLPixelFormat 540/543), eliminating App Store screenshot magenta/green cast (user-confirmed).", "Wave 2 (#47) bisected upstream 4c7f132 A650 hang to PR #137 pso-v1 warm reload and gated it off for A650 (0x0605xxxx) in wh1stl3/NativeMetal aebaa40 (2/2 gate boots, GPU_REC n=0, CRASH=2, 118.0/114.2 fps). Combined with #40 (DEVELOPMENT strip + ARMv8.2-A LSE), Settings transition improved p99 75.00->25.23 ms (>33.3ms 13->2)."]
+findings = ["Unlocked 2560x1600 home/CC hits 119.9 fps (p50=8.33 ms, j16=0, j33=0) landscape and 118.3 fps portrait; GPU_REC=0, fsr=0x400, idle drops to lvl=1, BO_MEM live=38M.", "NativeMetal 6fef6f2 restores TPL1 {Z,X,Y,ONE} swizzle for 2-plane YCbCr 420v/420f/P010 (MTLPixelFormat 540/543), eliminating App Store screenshot magenta/green cast (user-confirmed).", "Wave 2 (#47) bisected upstream 4c7f132 A650 hang to PR #137 pso-v1 warm reload and gated it off for A650 (0x0605xxxx) in wh1stl3/NativeMetal aebaa40 (2/2 gate boots, GPU_REC n=0, CRASH=2, 118.0/114.2 fps). Combined with #40 (DEVELOPMENT strip + ARMv8.2-A LSE), Settings transition improved p99 75.00->25.23 ms (>33.3ms 13->2).", "Wave 1 (#53) restored useRotPhys in _packA740Descriptor, gated rotWritable UBWC4 strip/evict, guarded RO self-copy in nm_v2_init_gpu_rot_logical_from_phys, and relaxed needRotFlush in wh1stl3/NativeMetal 4f24e00 (CDHash=6eae9ecacfeb0e45a5fed55197031e5d86e0a2a8, test_pso_sds_roundtrip ASan+UBSan PASS, orient 3 VIG0=0xca014000 map=6 mfail=0 GPU_REC n=0 CRASH=2; visual pixel check pending human eye check)."]
 completion = ["Full 120 Hz Metal UI acceleration verified across portrait and landscape with zero GPU recovery faults."]
 limits = ["NativeMetal is maintained in wh1stl3/NativeMetal (feat/enuma-a650) and staged locally as an addon bundle."]
 next_action = ["Verify 4K/60fps video playback color/perf and continue monitoring GPU BO ledger during Camera Phase 3."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/wave1-display-flicker-landscape-20261229-observation.md"
+command = "COM4 orient 3 && COM4 dpu"
+revision = "62fd2a6652eda42ac10b6b94d1cf05dcadecb417"
+result = "NativeMetal 4f24e00 (CDHash=6eae9ecacfeb0e45a5fed55197031e5d86e0a2a8, bootimg 174.09 MiB): orient 3 VIG0=0xca014000, map=6, mfail=0, fmt0/fmt1=0xfa0000, GPU_REC n=0, CRASH=2 (visual pixel check pending human eye)."
 
 [[area.evidence]]
 kind = "device"

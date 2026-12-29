@@ -99,20 +99,31 @@ def transform_display_sources(native_src, enuma_src):
         'static inline bool enumaUbwcCovers(uint32_t total, uint32_t off, uint32_t pitch, uint32_t fpitch) {\n'
         '    return total >= 4096u && off > 0u && off < total && pitch >= 64u && !(pitch & 63u) && fpitch >= 64u && !(fpitch & 63u);\n'
         '}\n'
-        'static inline bool enumaUbwcStore(uint64_t physical, void *compDesc, uint32_t total, uint32_t off, uint32_t pitch, uint32_t fpitch) {\n'
+        'static inline bool enumaUbwcStore(uint64_t physical, void *compDesc, uint32_t total, uint32_t off, uint32_t pitch, uint32_t fpitch, bool idempotent = false) {\n'
         '    if (!gEnumaUbwcLock || !physical || (physical & 4095u) || !enumaUbwcCovers(total, off, pitch, fpitch)) return false;\n'
         '    bool ok = false, addedComp = false, matched = false;\n'
-        '    void *oldComp = nullptr;\n'
+        '    void *oldComp = nullptr, *staleComp = nullptr;\n'
         '    int emptyIdx = -1;\n'
         '    IOLockLock(gEnumaUbwcLock);\n'
         '    for (unsigned i = 0; i < kEnumaUbwcMaxEntries; ++i) {\n'
         '        auto &e = gEnumaUbwcEntries[i];\n'
         '        if (!e.physical) { if (emptyIdx < 0) emptyIdx = int(i); continue; }\n'
-        '        if (e.physical != physical) { if (compDesc && e.compDesc == compDesc) { matched = true; break; } continue; }\n'
+        '        if (e.physical != physical) {\n'
+        '            if (compDesc && e.compDesc == compDesc) {\n'
+        '                if (!idempotent) { matched = true; break; }\n'
+        '                staleComp = e.compDesc; e = {};\n'
+        '                if (emptyIdx < 0) emptyIdx = int(i);\n'
+        '            }\n'
+        '            continue;\n'
+        '        }\n'
         '        matched = true;\n'
-        '        if (e.compDesc == compDesc && e.totalBytes == total && e.pixelOffset == off && e.pixelPitch == pitch && e.flagPitch == fpitch && e.users != UINT32_MAX) {\n'
-        '            ++e.users;\n'
-        '            ok = true;\n'
+        '        if (e.compDesc == compDesc && e.totalBytes == total && e.pixelOffset == off && e.pixelPitch == pitch && e.flagPitch == fpitch) {\n'
+        '            if (idempotent) {\n'
+        '                ok = true;\n'
+        '            } else if (e.users != UINT32_MAX) {\n'
+        '                ++e.users;\n'
+        '                ok = true;\n'
+        '            }\n'
         '        } else if (compDesc || !e.compDesc) {\n'
         '            oldComp = e.compDesc;\n'
         '            e = {physical, compDesc, total, off, pitch, fpitch, 1u};\n'
@@ -128,6 +139,7 @@ def transform_display_sources(native_src, enuma_src):
         '    }\n'
         '    IOLockUnlock(gEnumaUbwcLock);\n'
         '    if (addedComp && compDesc) static_cast<IOMemoryDescriptor *>(compDesc)->retain();\n'
+        '    if (staleComp) static_cast<IOMemoryDescriptor *>(staleComp)->release();\n'
         '    if (oldComp) static_cast<IOMemoryDescriptor *>(oldComp)->release();\n'
         '    return ok;\n'
         '}\n'
@@ -216,7 +228,8 @@ def transform_display_sources(native_src, enuma_src):
         '    return false;\n'
         '}\n'
         'bool native_adreno_note_ubwc_surface(uint64_t pa, uint32_t b, uint32_t m0, uint32_t m1, uint32_t m2) { return enumaUbwcStore(pa, nullptr, b, m0, m1, m2); }\n'
-        'bool native_adreno_note_ubwc_companion(uint64_t pa, void *c, uint32_t b, uint32_t m0, uint32_t m1, uint32_t m2) { return c && enumaUbwcStore(pa, c, b, m0, m1, m2); }\n'
+        'bool native_adreno_note_ubwc_companion(uint64_t pa, void *c, uint32_t b, uint32_t m0, uint32_t m1, uint32_t m2) { return c && enumaUbwcStore(pa, c, b, m0, m1, m2, false); }\n'
+        'bool native_adreno_ensure_ubwc_companion(uint64_t pa, void *c, uint32_t b, uint32_t m0, uint32_t m1, uint32_t m2, bool already_paired) { return c && enumaUbwcStore(pa, c, b, m0, m1, m2, already_paired); }\n'
         'void native_adreno_clear_ubwc_surface(uint64_t pa) {\n'
         '    if (!gEnumaUbwcLock || !pa) return;\n'
         '    IOLockLock(gEnumaUbwcLock);\n'
@@ -641,6 +654,8 @@ def transform_display_sources(native_src, enuma_src):
         "        if(slot.surface) {\n"
         "            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}\n"
         "            slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);\n"
+        "            slot={};\n"
+        "            __atomic_store_n(&gEnumaScanoutSlotPa[pick],0ULL,__ATOMIC_RELEASE);\n"
         "            native_legacy_direct[6]=native_legacy_direct[6]+1;\n"
         "        }\n"
         "        if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){if(compMem){compMem->complete();compMem->release();}native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}\n"
@@ -675,12 +690,14 @@ def transform_display_sources(native_src, enuma_src):
     native_disp = one(
         native_disp,
         "        flip(directSlots[slot].iova,stride);directBoot=false;\n",
-        "        flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;firstFramePresented=true;\n",
+        "        flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;\n"
+        "        if(!firstFramePresented){firstFramePresented=true;clearBootFramebufferOnce();}\n",
     )
     native_disp = one(
         native_disp,
         "                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n",
-        "                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;firstFramePresented=true;\n",
+        "                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;\n"
+        "                if(!firstFramePresented){firstFramePresented=true;clearBootFramebufferOnce();}\n",
     )
     native_disp = one(
         native_disp,
@@ -749,7 +766,7 @@ def transform_display_sources(native_src, enuma_src):
         native_disp,
         "public:\n    // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.\n",
         "public:\n"
-        "    void blankToBoot() {\n"
+        "    void clearBootFramebufferOnce() {\n"
         "        if(!bootBlanked && bootMapping) {\n"
         "            PE_Video pv={};\n"
         "            if(!PE_current_console(&pv) && pv.v_width && pv.v_height && native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),pv.v_rowBytes,(uint32_t)pv.v_width,(uint32_t)pv.v_height,0xFF000000U)) {\n"
@@ -757,6 +774,9 @@ def transform_display_sources(native_src, enuma_src):
         "                shadowValid=false;bootBlanked=true;\n"
         "            }\n"
         "        }\n"
+        "    }\n"
+        "    void blankToBoot() {\n"
+        "        clearBootFramebufferOnce();\n"
         "        directToBoot();\n"
         "    }\n"
         "    IOPlatformDevice *makeLiveNub() {\n"
