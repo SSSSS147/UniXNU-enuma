@@ -173,7 +173,7 @@ uint32_t enuma_pkb_get_lock_state(const struct enuma_keybag_state *kb)
 
 uint32_t enuma_pkb_get_sls(const struct enuma_keybag_state *kb)
 {
-    if (!kb || kb->bypass_active) return ENUMA_AKS_SLS_UNLOCKED;
+    if (!kb || kb->bypass_active || !kb->has_passcode) return ENUMA_AKS_SLS_DISABLED;
     return kb->sls;
 }
 
@@ -245,14 +245,24 @@ int enuma_pkb_lock(struct enuma_keybag_state *kb)
     return ENUMA_PKB_OK;
 }
 
+int enuma_pkb_verify_only(struct enuma_keybag_state *kb, const uint8_t *pw, size_t pw_len, uint64_t now_s)
+{
+    if (!kb) return ENUMA_PKB_ERR_PARAM;
+    if (kb->bypass_active || !kb->has_passcode) return ENUMA_PKB_OK;
+    return verify_pw(kb, pw, pw_len, now_s);
+}
+
 int enuma_pkb_unlock(struct enuma_keybag_state *kb, const uint8_t *pw, size_t pw_len, uint64_t now_s)
 {
     if (!kb) return ENUMA_PKB_ERR_PARAM;
     if (kb->bypass_active || !kb->has_passcode) {
         kb->locked = 0u;
         kb->unlocked_since_boot = 1u;
-        kb->sls = ENUMA_AKS_SLS_UNLOCKED;
+        kb->sls = ENUMA_AKS_SLS_DISABLED;
         return ENUMA_PKB_OK;
+    }
+    if (pw_len == 0u && kb->sls == ENUMA_AKS_SLS_BIO_UNLOCKED) {
+        return enuma_pkb_consume_bio_unlock(kb);
     }
     int rc = verify_pw(kb, pw, pw_len, now_s);
     if (rc != ENUMA_PKB_OK) return rc;

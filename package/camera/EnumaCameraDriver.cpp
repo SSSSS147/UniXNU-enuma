@@ -585,32 +585,27 @@ struct CamSmmuState {
     uint32_t shift;
     uint32_t pages;
     uint32_t bank;
-    uint32_t old_bank[3];
-    uint32_t slots[4];
-    uint32_t old_s2cr[4];
-    bool new_bank;
 };
 
 static int cam_smmu_route_ife(CamSmmuState &s)
 {
-    // Read-only discovery first: if UEFI ArmSmmuDetachLib already routed all 4 CAMSS
-    // IFE-lite SIDs (0x800, 0x801, 0x840, 0x841) to pass-through CB(s), do ZERO writes.
-    // Controlled fallback: if UEFI missed any SID, NEVER write HYP-locked GR1 and NEVER
-    // touch active CB4/6/7/8; reuse an existing SCTLR.M=0 pass-through CB and write only
-    // the missing SIDs into free GR0 SMR/S2CR slots (cleaned up on unroute).
+    // Strictly read-only discovery: UEFI ArmSmmuDetachLib pre-routes CAMSS IFE-lite
+    // SIDs (0x800, 0x840) to pass-through CB (e.g. CB9). ZERO EL1 GR0/GR1 writes.
     s = {};
-    for (unsigned i = 0u; i < 4u; ++i) {
-        s.slots[i] = 0xFFFFu;
-        s.old_s2cr[i] = 0u;
-    }
     s.bank = 0xFFFFu;
     s.map = map_phys_window(ENUMA_CAM_APPS_SMMU_PHYS, ENUMA_CAM_APPS_SMMU_SIZE, &s.va);
     if (!s.map || !s.va) return -1;
 
+    auto release_map = [&]() {
+        if (s.map) {
+            s.map->release();
+            s.map = nullptr;
+            s.va = nullptr;
+        }
+    };
     auto sr = [&](uint32_t off) -> uint32_t { return s.va[off / 4u]; };
-    auto sw = [&](uint32_t off, uint32_t v) { s.va[off / 4u] = v; cam_dsb(); };
     const uint32_t cr0 = sr(0x00u), id0 = sr(0x20u), id1 = sr(0x24u);
-    if ((cr0 & (1u << 3)) != 0u) return -2;
+    if ((cr0 & (1u << 3)) != 0u) { release_map(); return -2; }
     const uint32_t streams = id0 & 0xFFu;
     const uint32_t banks = id1 & 0xFFu;
     s.shift = ((id1 >> 31) != 0u) ? 16u : 12u;
@@ -618,20 +613,16 @@ static int cam_smmu_route_ife(CamSmmuState &s)
     auto cb_off = [&](uint32_t i) -> uint32_t { return (s.pages + i) << s.shift; };
     if (streams == 0u || streams > 128u || banks == 0u || banks > 128u ||
         cb_off(banks) > ENUMA_CAM_APPS_SMMU_SIZE) {
+        release_map();
         return -3;
     }
     static const uint32_t kSids[4] = { 0x800u, 0x801u, 0x840u, 0x841u };
     uint32_t routed = 0u;
     uint32_t found_cb = 0xFFFFu;
-    uint32_t shared_bank = 0xFFFFu;
-    bool free_slot[128] = {};
-    uint32_t n_free = 0u;
     for (uint32_t i = 0u; i < streams; ++i) {
         uint32_t smr = sr(0x800u + 4u * i);
         uint32_t s2cr = sr(0xC00u + 4u * i);
         if ((smr & (1u << 31)) == 0u) {
-            free_slot[i] = true;
-            ++n_free;
             continue;
         }
         uint32_t sid = smr & 0x7FFFu;
@@ -639,10 +630,6 @@ static int cam_smmu_route_ife(CamSmmuState &s)
         uint32_t type = (s2cr >> 16) & 3u;
         uint32_t cb = s2cr & 0xFFu;
         if (type == 0u && cb < banks && (sr(cb_off(cb)) & 1u) == 0u) {
-            if (shared_bank == 0xFFFFu && cb != 4u && cb != 6u && cb != 7u && cb != 8u &&
-                sr((1u << s.shift) + 4u * cb) == 0x10000u) {
-                shared_bank = cb;
-            }
             for (uint32_t n = 0u; n < 4u; ++n) {
                 if ((routed & (1u << n)) == 0u && (sid & ~mask) == (kSids[n] & ~mask)) {
                     routed |= (1u << n);
@@ -655,47 +642,12 @@ static int cam_smmu_route_ife(CamSmmuState &s)
         // UEFI ArmSmmuDetachLib pre-routed CAMSS IFE-lite SIDs 0x800 & 0x840 to pass-through CB (e.g. CB9).
         // On SM8250, 0x801/0x841 are masked/rejected by apps-smmu SMR; accept 0x05 with ZERO EL1 GR0/GR1 writes.
         s.bank = found_cb;
+        enuma_cam_cap_diag[10] = routed | (found_cb << 8);
         return static_cast<int>(routed);
     }
-    // Controlled GR0-only fallback (never touch GR1, never touch CB4/6/7/8).
-    uint32_t target_cb = (shared_bank != 0xFFFFu) ? shared_bank : found_cb;
-    if (target_cb == 0xFFFFu || target_cb == 4u || target_cb == 6u || target_cb == 7u || target_cb == 8u) {
-        enuma_cam_cap_diag[10] = routed | (streams << 8) | (banks << 16);
-        return -9;
-    }
-    uint32_t needed = 0u;
-    for (uint32_t n = 0u; n < 4u; ++n) {
-        if ((routed & (1u << n)) == 0u) ++needed;
-    }
-    if (n_free < needed) {
-        enuma_cam_cap_diag[10] = routed | (n_free << 8) | (target_cb << 16);
-        return -9;
-    }
-    s.bank = target_cb;
-    uint32_t slot_idx = 0u;
-    for (uint32_t n = 0u; n < 4u; ++n) {
-        if ((routed & (1u << n)) != 0u) continue;
-        while (slot_idx < streams && !free_slot[slot_idx]) ++slot_idx;
-        if (slot_idx >= streams) break;
-        const uint32_t i = slot_idx++;
-        s.slots[n] = i;
-        s.old_s2cr[n] = sr(0xC00u + 4u * i);
-        sw(0xC00u + 4u * i, target_cb & 0xFFu);
-        sw(0x800u + 4u * i, (1u << 31) | (0x400u << 16) | kSids[n]);
-        if ((sr(0x800u + 4u * i) & (1u << 31)) != 0u) {
-            routed |= (1u << n);
-        } else {
-            sw(0x800u + 4u * i, (1u << 31) | kSids[n]);
-            if ((sr(0x800u + 4u * i) & (1u << 31)) != 0u) {
-                routed |= (1u << n);
-            }
-        }
-    }
-    enuma_cam_cap_diag[10] = 0x80000000u | routed | (target_cb << 8);
-    if (routed != 0x0Fu) {
-        return -9;
-    }
-    return static_cast<int>(routed);
+    enuma_cam_cap_diag[10] = routed | (streams << 8) | (banks << 16);
+    release_map();
+    return -9;
 }
 
 static uint32_t cam_smmu_unroute_ife(CamSmmuState &s)
@@ -703,20 +655,8 @@ static uint32_t cam_smmu_unroute_ife(CamSmmuState &s)
     uint32_t fsr = 0u;
     if (s.va && s.bank != 0xFFFFu) {
         fsr = s.va[((s.pages + s.bank) << s.shift) / 4u + 0x58u / 4u];
-        for (uint32_t n = 0u; n < 4u; ++n) {
-            if (s.slots[n] != 0xFFFFu) {
-                const uint32_t i = s.slots[n];
-                s.va[(0x800u + 4u * i) / 4u] = 0u;
-                s.va[(0xC00u + 4u * i) / 4u] = s.old_s2cr[n];
-                cam_dsb();
-            }
-        }
     }
-    for (uint32_t n = 0u; n < 4u; ++n) {
-        s.slots[n] = 0xFFFFu;
-        s.old_s2cr[n] = 0u;
-    }
-    s.new_bank = false;
+    s.bank = 0xFFFFu;
     if (s.map) {
         s.map->release();
         s.map = nullptr;

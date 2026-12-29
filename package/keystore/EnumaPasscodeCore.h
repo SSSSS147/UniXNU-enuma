@@ -28,10 +28,12 @@ extern "C" {
 #define ENUMA_AKS_STATE_LOCKED        (1u << 0)
 #define ENUMA_AKS_STATE_NO_PIN        (1u << 1)
 #define ENUMA_AKS_STATE_UNLOCKED_BOOT (1u << 2)
+#define ENUMA_AKS_STATE_MESA_TOKEN    (1u << 4)
 
 // SBFMobileKeyBagState system lock states (sls = 0..7 verified in 21H461).
 #define ENUMA_AKS_SLS_UNLOCKED        0u
 #define ENUMA_AKS_SLS_LOCKED          1u
+#define ENUMA_AKS_SLS_DISABLED        3u
 #define ENUMA_AKS_SLS_BIO_UNLOCKED    7u
 
 // Return codes.
@@ -80,6 +82,7 @@ int enuma_pkb_delete_passcode(struct enuma_keybag_state *kb, const uint8_t *cur_
                               uint64_t now_s);
 int enuma_pkb_lock(struct enuma_keybag_state *kb);
 int enuma_pkb_unlock(struct enuma_keybag_state *kb, const uint8_t *pw, size_t pw_len, uint64_t now_s);
+int enuma_pkb_verify_only(struct enuma_keybag_state *kb, const uint8_t *pw, size_t pw_len, uint64_t now_s);
 int enuma_pkb_bio_unlock(struct enuma_keybag_state *kb);
 int enuma_pkb_consume_bio_unlock(struct enuma_keybag_state *kb);
 

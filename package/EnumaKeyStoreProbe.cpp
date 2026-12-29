@@ -37,9 +37,50 @@ extern "C" uint32_t native_aks_lock_state(void)
     }
     return 0;
 }
+static uint64_t g_aks_sel_mask_lo = 0ULL;
+static uint64_t g_aks_sel_mask_hi = 0ULL;
+static uint32_t g_aks_calls = 0u;
+static uint32_t g_aks_errs = 0u;
+static uint32_t g_aks_last_sel = 0u;
+static int32_t  g_aks_last_rc = 0;
+static uint32_t g_aks_last_err_sel = 0u;
+static int32_t  g_aks_last_err_rc = 0;
+static uint32_t g_aks_open_cnt = 0u;
+
 extern "C" void native_keyevents_open_refused(void) {}
-extern "C" void native_aks_opened(void) {}
-extern "C" void native_aks_call(uint32_t, int32_t) {}
+extern "C" void native_aks_opened(void) {
+    __atomic_fetch_add(&g_aks_open_cnt, 1u, __ATOMIC_RELAXED);
+}
+extern "C" void native_aks_call(uint32_t selector, int32_t result) {
+    if (selector < 64u) {
+        __atomic_fetch_or(&g_aks_sel_mask_lo, 1ULL << selector, __ATOMIC_RELAXED);
+    } else if (selector < 128u) {
+        __atomic_fetch_or(&g_aks_sel_mask_hi, 1ULL << (selector - 64u), __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&g_aks_calls, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_aks_last_sel, selector, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_aks_last_rc, result, __ATOMIC_RELAXED);
+    if (result != 0) {
+        __atomic_fetch_add(&g_aks_errs, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_aks_last_err_sel, selector, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_aks_last_err_rc, result, __ATOMIC_RELAXED);
+    }
+}
+extern "C" void enuma_aks_get_call_diag(uint64_t out_masks[2], uint32_t out_u32[7]) {
+    if (out_masks) {
+        out_masks[0] = __atomic_load_n(&g_aks_sel_mask_lo, __ATOMIC_RELAXED);
+        out_masks[1] = __atomic_load_n(&g_aks_sel_mask_hi, __ATOMIC_RELAXED);
+    }
+    if (out_u32) {
+        out_u32[0] = __atomic_load_n(&g_aks_calls, __ATOMIC_RELAXED);
+        out_u32[1] = __atomic_load_n(&g_aks_errs, __ATOMIC_RELAXED);
+        out_u32[2] = __atomic_load_n(&g_aks_last_sel, __ATOMIC_RELAXED);
+        out_u32[3] = static_cast<uint32_t>(__atomic_load_n(&g_aks_last_rc, __ATOMIC_RELAXED));
+        out_u32[4] = __atomic_load_n(&g_aks_last_err_sel, __ATOMIC_RELAXED);
+        out_u32[5] = static_cast<uint32_t>(__atomic_load_n(&g_aks_last_err_rc, __ATOMIC_RELAXED));
+        out_u32[6] = __atomic_load_n(&g_aks_open_cnt, __ATOMIC_RELAXED);
+    }
+}
 
 // Prefer the provisioned platform seed; chip-id is a diagnostic fallback.
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity)

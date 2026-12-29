@@ -125,6 +125,8 @@ extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute_
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
 extern "C" void enuma_aks_get_diag(uint32_t out[6]) __attribute__((weak_import));
+extern "C" void enuma_aks_get_call_diag(uint64_t out_masks[2], uint32_t out_u32[7]) __attribute__((weak_import));
+extern "C" void enuma_aks_get_ext_diag(uint64_t *acm_mask, uint32_t out_u32[8]) __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_cap_diag[12] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_c5_diag[16] __attribute__((weak_import));
@@ -3080,11 +3082,31 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
         if (&enuma_aks_get_diag) {
             uint32_t ad[6] = {};
             enuma_aks_get_diag(ad);
-            char line[128];
+            char line[192];
             snprintf(line, sizeof(line),
                      "AKS init=%u has_pw=%u locked=%u sls=%u bypass=%u gen=%u\r\n",
                      ad[0], ad[1], ad[2], ad[3], ad[4], ad[5]);
             tx_enqueue_str(c, line);
+            if (&enuma_aks_get_call_diag) {
+                uint64_t masks[2] = {};
+                uint32_t u[7] = {};
+                enuma_aks_get_call_diag(masks, u);
+                snprintf(line, sizeof(line),
+                         "AKS_IO calls=%u errs=%u open=%u last=0x%x/0x%x err=0x%x/0x%x mask=0x%llx:%llx\r\n",
+                         u[0], u[1], u[6], u[2], u[3], u[4], u[5],
+                         (unsigned long long)masks[1], (unsigned long long)masks[0]);
+                tx_enqueue_str(c, line);
+            }
+            if (&enuma_aks_get_ext_diag) {
+                uint64_t acm_mask = 0ULL;
+                uint32_t au[8] = {};
+                enuma_aks_get_ext_diag(&acm_mask, au);
+                snprintf(line, sizeof(line),
+                         "ACM_IO cmds=%u miss=%u(r=%u) sys=%u last=c%u/dt%u/ct%u/rc%d mask=0x%llx\r\n",
+                         au[0], au[1], au[2], au[7], au[3], au[5], au[6],
+                         static_cast<int32_t>(au[4]), (unsigned long long)acm_mask);
+                tx_enqueue_str(c, line);
+            }
         } else {
             tx_enqueue_str(c, "AKS unavail\r\n");
         }

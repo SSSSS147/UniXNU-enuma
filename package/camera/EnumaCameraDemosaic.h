@@ -57,6 +57,7 @@ typedef struct {
     uint32_t sum_g;
     uint32_t sum_b;
     uint32_t samples;
+    uint32_t site_means_packed; /* c0 | (c1<<8) | (c2<<16) | (c3<<24) */
     uint8_t  lut[3][256];
     uint8_t  lut_ready;
 } EnumaCamTone;
@@ -167,6 +168,7 @@ static inline int enuma_cam_raw10_to_nv12(const uint8_t *raw,
     }
 
     uint32_t sum_r = 0u, sum_g = 0u, sum_b = 0u, samples = 0u;
+    uint32_t sum_c[4] = {0u, 0u, 0u, 0u};
     for (uint32_t y = 0u; y < oh; ++y) {
         uint32_t sy = (y0 + (uint32_t)(((uint64_t)y * ch) / oh)) & ~1u;
         if (sy + 1u >= sh) sy = (sh - 2u) & ~1u;
@@ -185,6 +187,10 @@ static inline int enuma_cam_raw10_to_nv12(const uint8_t *raw,
             const uint32_t g  = (c[0] + c[1] + c[2] + c[3] - r - bl) >> 1;
 
             if (((x & 7u) == 0u) && ((y & 7u) == 0u)) {
+                sum_c[0] += c[0];
+                sum_c[1] += c[1];
+                sum_c[2] += c[2];
+                sum_c[3] += c[3];
                 sum_r += (r > ENUMA_CAM_RAW10_BLACK) ? (r - ENUMA_CAM_RAW10_BLACK) : 0u;
                 sum_g += (g > ENUMA_CAM_RAW10_BLACK) ? (g - ENUMA_CAM_RAW10_BLACK) : 0u;
                 sum_b += (bl > ENUMA_CAM_RAW10_BLACK) ? (bl - ENUMA_CAM_RAW10_BLACK) : 0u;
@@ -194,14 +200,26 @@ static inline int enuma_cam_raw10_to_nv12(const uint8_t *raw,
             const int32_t R = tone->lut[0][r];
             const int32_t G = tone->lut[1][g];
             const int32_t B = tone->lut[2][bl];
-            yo[x] = enuma_cam_clamp_u8(16 + ((66 * R + 129 * G + 25 * B + 128) >> 8));
+            /* Full-Range ('420f') BT.601 YCbCr conversion */
+            yo[x] = enuma_cam_clamp_u8((77 * R + 150 * G + 29 * B + 128) >> 8);
             if (((y & 1u) == 0u) && ((x & 1u) == 0u)) {
-                co[x]      = enuma_cam_clamp_u8(128 + ((-38 * R - 74 * G + 112 * B + 128) >> 8));
-                co[x + 1u] = enuma_cam_clamp_u8(128 + ((112 * R - 94 * G - 18 * B + 128) >> 8));
+                co[x]      = enuma_cam_clamp_u8(128 + ((-43 * R - 85 * G + 128 * B + 128) >> 8));
+                co[x + 1u] = enuma_cam_clamp_u8(128 + ((128 * R - 107 * G - 21 * B + 128) >> 8));
             }
         }
     }
 
+    if (samples > 0u) {
+        uint32_t m0 = sum_c[0] / samples;
+        uint32_t m1 = sum_c[1] / samples;
+        uint32_t m2 = sum_c[2] / samples;
+        uint32_t m3 = sum_c[3] / samples;
+        if (m0 > 255u) m0 = 255u;
+        if (m1 > 255u) m1 = 255u;
+        if (m2 > 255u) m2 = 255u;
+        if (m3 > 255u) m3 = 255u;
+        tone->site_means_packed = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+    }
     tone->sum_r = sum_r;
     tone->sum_g = sum_g;
     tone->sum_b = sum_b;

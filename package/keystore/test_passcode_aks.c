@@ -119,10 +119,53 @@ static void test_bio_unlock_and_drcs(void) {
     printf("PASS: test_bio_unlock_and_drcs\n");
 }
 
+static void test_wave1_verify_only_disabled_and_global_creds(void) {
+    struct enuma_keybag_state kb, kb2;
+    const uint8_t dev_id[8] = { 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38 };
+    const uint8_t salt[16] = { 9,8,7,6,5,4,3,2,1,0,1,2,3,4,5,6 };
+    const uint8_t pw[] = "123456";
+    const uint8_t bad[] = "000000";
+
+    // No passcode -> SLS_DISABLED (3)
+    enuma_pkb_init(&kb, dev_id, 0);
+    assert(enuma_pkb_get_sls(&kb) == ENUMA_AKS_SLS_DISABLED);
+
+    // Set passcode, lock, verify_only must NOT unlock
+    assert(enuma_pkb_set_passcode(&kb, NULL, 0u, pw, 6u, salt, 100u) == ENUMA_PKB_OK);
+    assert(enuma_pkb_lock(&kb) == ENUMA_PKB_OK);
+    assert(enuma_pkb_verify_only(&kb, bad, 6u, 101u) == ENUMA_PKB_ERR_BAD_PASSCODE);
+    assert(kb.locked == 1u);
+    assert(enuma_pkb_verify_only(&kb, pw, 6u, 102u) == ENUMA_PKB_OK);
+    assert(kb.locked == 1u); // still locked!
+
+    // Bypass mode -> SLS_DISABLED (3)
+    uint8_t wire[ENUMA_PKB_WIRE_SIZE];
+    size_t wlen = 0u;
+    assert(enuma_pkb_serialize(&kb, wire, sizeof(wire), &wlen) == ENUMA_PKB_OK);
+    assert(enuma_pkb_deserialize(&kb2, wire, wlen, 1) == ENUMA_PKB_OK);
+    assert(enuma_pkb_get_sls(&kb2) == ENUMA_AKS_SLS_DISABLED);
+
+    // Normal restore -> has_pw=1, locked=1, sls=LOCKED
+    assert(enuma_pkb_deserialize(&kb2, wire, wlen, 0) == ENUMA_PKB_OK);
+    assert(kb2.has_passcode == 1u && kb2.locked == 1u);
+    assert(enuma_pkb_get_sls(&kb2) == ENUMA_AKS_SLS_LOCKED);
+
+    // Bio unlock consumed via enuma_pkb_unlock with pw_len == 0
+    assert(enuma_pkb_unlock(&kb2, pw, 6u, 200u) == ENUMA_PKB_OK);
+    assert(enuma_pkb_lock(&kb2) == ENUMA_PKB_OK);
+    assert(enuma_pkb_bio_unlock(&kb2) == ENUMA_PKB_OK);
+    assert(enuma_pkb_get_sls(&kb2) == ENUMA_AKS_SLS_BIO_UNLOCKED);
+    assert(enuma_pkb_unlock(&kb2, NULL, 0u, 201u) == ENUMA_PKB_OK);
+    assert(kb2.locked == 0u);
+    assert(enuma_pkb_get_sls(&kb2) == ENUMA_AKS_SLS_UNLOCKED);
+    printf("PASS: test_wave1_verify_only_and_disabled\n");
+}
+
 int main(void) {
     test_passcode_lifecycle_and_persist();
     test_escape_switches_and_backoff_cap();
     test_bio_unlock_and_drcs();
-    printf("test_passcode_aks: ALL 3 SUITES PASSED\n");
+    test_wave1_verify_only_disabled_and_global_creds();
+    printf("test_passcode_aks: ALL 4 SUITES PASSED\n");
     return 0;
 }

@@ -189,29 +189,32 @@ static inline bool enuma_wi_frame_run_update(struct enuma_wi_frame_tracker *t,
                                              uint64_t now_ns)
 {
     if (!t || slot < 0 || slot >= 4 || now_ns == 0ULL) return false;
-    uint64_t prev = t->last_ns[slot];
+    uint64_t prev = __atomic_load_n(&t->last_ns[slot], __ATOMIC_ACQUIRE);
     if (prev == 0ULL) {
-        t->last_ns[slot] = now_ns;
-        t->run_len[slot] = 1u;
+        __atomic_store_n(&t->run_len[slot], 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->last_ns[slot], now_ns, __ATOMIC_RELEASE);
         return false;
     }
     if (now_ns <= prev) {
-        return t->run_len[slot] >= 2u;
+        return __atomic_load_n(&t->run_len[slot], __ATOMIC_ACQUIRE) >= 2u;
     }
     uint64_t delta = now_ns - prev;
     if (delta < ENUMA_WI_MIN_FRAME_NS) {
         /* Duplicate notification for the same frame */
-        return t->run_len[slot] >= 2u;
+        return __atomic_load_n(&t->run_len[slot], __ATOMIC_ACQUIRE) >= 2u;
     }
-    t->last_ns[slot] = now_ns;
     if (delta <= ENUMA_WI_MAX_FRAME_NS) {
-        if (t->run_len[slot] < ENUMA_WI_RUN_CAP) {
-            ++t->run_len[slot];
+        uint32_t cur = __atomic_load_n(&t->run_len[slot], __ATOMIC_ACQUIRE);
+        if (cur < ENUMA_WI_RUN_CAP) {
+            ++cur;
+            __atomic_store_n(&t->run_len[slot], cur, __ATOMIC_RELEASE);
         }
-        return t->run_len[slot] >= 2u;
+        __atomic_store_n(&t->last_ns[slot], now_ns, __ATOMIC_RELEASE);
+        return cur >= 2u;
     }
     /* Gap > 35ms (e.g. 10 Hz static desktop) resets run length */
-    t->run_len[slot] = 1u;
+    __atomic_store_n(&t->run_len[slot], 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->last_ns[slot], now_ns, __ATOMIC_RELEASE);
     return false;
 }
 

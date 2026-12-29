@@ -808,21 +808,39 @@ static void test_phase3_ring_and_demosaic(void) {
                                          y_buf, 16u, uv_buf, 16u, 8u, 8u, &tone);
         assert(rc == 0);
         assert(tone.lut_ready == 1u);
-        assert(y_buf[0] >= 16u && y_buf[0] <= 235u);
+        /* Full-range '420f' neutral gray: Cb == 128, Cr == 128 */
+        assert(uv_buf[0] == 128u && uv_buf[1] == 128u);
+        assert(tone.site_means_packed == 0x80808080u);
     }
 
-    // 3. Saturated highlight & black pedestal clamping
+    // 3. Saturated highlight & black pedestal clamping (Full-range '420f')
     memset(raw, 0xFFu, sizeof(raw));
     memset(&tone, 0, sizeof(tone));
     assert(enuma_cam_raw10_to_nv12(raw, 32u, 16u, 16u, ENUMA_CAM_BAYER_GRBG,
                                    y_buf, 16u, uv_buf, 16u, 8u, 8u, &tone) == 0);
-    assert(y_buf[0] >= 200u);
+    assert(y_buf[0] >= 220u);
+    assert(uv_buf[0] == 128u && uv_buf[1] == 128u);
 
     memset(raw, 0x00u, sizeof(raw));
     memset(&tone, 0, sizeof(tone));
     assert(enuma_cam_raw10_to_nv12(raw, 32u, 16u, 16u, ENUMA_CAM_BAYER_GRBG,
                                    y_buf, 16u, uv_buf, 16u, 8u, 8u, &tone) == 0);
-    assert(y_buf[0] == 16u);
+    assert(y_buf[0] == 0u);
+    assert(uv_buf[0] == 128u && uv_buf[1] == 128u);
+
+    // 3b. Pure green primary chroma check (RGGB: c[0]=R, c[1]=G, c[2]=G, c[3]=B)
+    memset(raw, 0x10u, sizeof(raw));
+    for (uint32_t ry = 0u; ry < 16u; ++ry) {
+        for (uint32_t rx = 0u; rx < 16u; ++rx) {
+            uint32_t byte_off = (rx / 4u) * 5u + (rx % 4u);
+            uint8_t is_g = ((ry & 1u) != (rx & 1u)) ? 1u : 0u;
+            raw[ry * 32u + byte_off] = is_g ? 0xF0u : 0x10u;
+        }
+    }
+    memset(&tone, 0, sizeof(tone));
+    assert(enuma_cam_raw10_to_nv12(raw, 32u, 16u, 16u, ENUMA_CAM_BAYER_RGGB,
+                                   y_buf, 16u, uv_buf, 16u, 8u, 8u, &tone) == 0);
+    assert(uv_buf[0] < 96u && uv_buf[1] < 96u); // Green has low Cb and low Cr
 
     // 4. Regression (#22): real OV8856 1640x1232 RAW10 stride must equal sm8250_raw10_stride_bytes(1640)=2064
     const uint32_t hw_stride = sm8250_raw10_stride_bytes(ENUMA_CAMERA_FRONT_WIDTH);
@@ -839,13 +857,14 @@ static void test_phase3_ring_and_demosaic(void) {
                                    ENUMA_CAMERA_FRONT_WIDTH, ENUMA_CAMERA_FRONT_HEIGHT,
                                    ENUMA_CAM_BAYER_GRBG,
                                    out_y, 1280u, out_uv, 1280u, 1280u, 720u, &tone) == -4);
-    // Fixed 2064 stride must succeed and produce valid video-range luma
+    // Fixed 2064 stride must succeed and produce valid full-range neutral luma/chroma
     assert(enuma_cam_raw10_to_nv12(full_raw, hw_stride,
                                    ENUMA_CAMERA_FRONT_WIDTH, ENUMA_CAMERA_FRONT_HEIGHT,
                                    ENUMA_CAM_BAYER_GRBG,
                                    out_y, 1280u, out_uv, 1280u, 1280u, 720u, &tone) == 0);
-    assert(out_y[0] >= 16u && out_y[0] <= 235u);
-    assert(out_y[1280u * 720u - 1u] >= 16u && out_y[1280u * 720u - 1u] <= 235u);
+    assert(out_y[0] > 0u && out_y[0] < 255u);
+    assert(out_y[1280u * 720u - 1u] == out_y[0]);
+    assert(out_uv[0] == 128u && out_uv[1] == 128u);
     free(out_uv);
     free(out_y);
     free(full_raw);

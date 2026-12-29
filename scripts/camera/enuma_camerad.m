@@ -286,14 +286,21 @@ static void *cam_capture_thread(void *arg);
             mark_fail(0x46u, -6);
             continue;
         }
+        const uint32_t bayer = (k->bayer_order <= ENUMA_CAM_BAYER_BGGR) ? k->bayer_order : gBayerOrder;
         int rc = enuma_cam_raw10_to_nv12(gFrames + k->buffer_offset[idx], stride, sw, sh,
-                                         gBayerOrder, yp, ys, cp, cs, ow, oh, &tone);
+                                         bayer, yp, ys, cp, cs, ow, oh, &tone);
         CVPixelBufferUnlockBaseAddress(pb, 0);
         k->reading = ENUMA_CAMERA_NONE;
         if (rc != 0) {
             CVPixelBufferRelease(pb);
             mark_fail(0x44u, rc);
             continue;
+        }
+        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                              kCVAttachmentMode_ShouldPropagate);
+        if (gFramesSent == 0u || (gFramesSent % 64u) == 0u) {
+            report_slot(1u, tone.site_means_packed);
         }
 
         if (!_fd) CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &_fd);

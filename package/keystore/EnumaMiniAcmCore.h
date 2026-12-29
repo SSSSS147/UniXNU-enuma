@@ -377,23 +377,34 @@ mini_acm_lookup_passphrase(MiniACMState * st, const uint8_t handle[kACMHandleSiz
 	if (st == NULL || handle == NULL || io_len == NULL) {
 		return false;
 	}
-	const MiniACMContext * ctx = mini_acm_find_ctx(st, handle);
-	if (ctx == NULL) {
-		return false;
-	}
 	const uint8_t * bytes = NULL;
 	size_t length = 0;
-	for (size_t index = 0; index < kACMMaxDataSlots; index++) {
-		const MiniACMDataSlot * slot = &st->data_slots[index];
-		if (slot->in_use && slot->ctx_cs_id == ctx->cs_id && slot->data_type == kACMDataTypePassphrase) {
-			bytes = slot->data;
-			length = slot->data_len;
-			break;
+	const MiniACMContext * ctx = mini_acm_find_ctx(st, handle);
+	if (ctx != NULL) {
+		for (size_t index = 0; index < kACMMaxDataSlots; index++) {
+			const MiniACMDataSlot * slot = &st->data_slots[index];
+			if (slot->in_use && slot->ctx_cs_id == ctx->cs_id && slot->data_type == kACMDataTypePassphrase) {
+				bytes = slot->data;
+				length = slot->data_len;
+				break;
+			}
+		}
+		if (bytes == NULL) {
+			for (size_t index = 0; index < kACMMaxCredsPerCtx; index++) {
+				const MiniACMCredential * credential = &ctx->creds[index];
+				if (credential->in_use && credential->type == kACMCredTypePassphrase &&
+				    (purpose == UINT32_MAX || credential->purpose == purpose)) {
+					bytes = credential->data;
+					length = credential->data_len;
+					break;
+				}
+			}
 		}
 	}
+	/* Fallback: search global_creds (kACMScopeGlobal) even when ctx is absent or holds no local cred. */
 	if (bytes == NULL) {
-		for (size_t index = 0; index < kACMMaxCredsPerCtx; index++) {
-			const MiniACMCredential * credential = &ctx->creds[index];
+		for (size_t index = 0; index < kACMMaxGlobalCreds; index++) {
+			const MiniACMCredential * credential = &st->global_creds[index];
 			if (credential->in_use && credential->type == kACMCredTypePassphrase &&
 			    (purpose == UINT32_MAX || credential->purpose == purpose)) {
 				bytes = credential->data;
