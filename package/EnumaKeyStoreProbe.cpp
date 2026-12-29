@@ -24,7 +24,19 @@ extern "C" bool native_aks_state_enabled(void)
     return standIn == 1 && original != 1;
 }
 
-extern "C" uint32_t native_aks_lock_state(void) { return 0; }
+extern "C" bool native_aks_bypass_enabled(void)
+{
+    unsigned bypass = 0;
+    return PE_parse_boot_argn("enuma-aks-bypass", &bypass, sizeof(bypass)) && bypass != 0;
+}
+
+extern "C" uint32_t native_aks_lock_state(void)
+{
+    if (native_aks_bypass_enabled()) {
+        return 0x6u; /* noPin | unlockedSinceBoot (non-destructive emergency bypass) */
+    }
+    return 0;
+}
 extern "C" void native_keyevents_open_refused(void) {}
 extern "C" void native_aks_opened(void) {}
 extern "C" void native_aks_call(uint32_t, int32_t) {}

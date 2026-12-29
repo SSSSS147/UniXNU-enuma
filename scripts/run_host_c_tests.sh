@@ -37,6 +37,7 @@ run_test() {
 run_test test_boot_timing package/test_boot_timing.c -Ipackage
 run_test test_audio package/audio/test_audio.c package/audio/BoleroTxMacro.c package/audio/Cs35l41Amp.c package/audio/Sm8250LpassAudio.c -Ipackage/audio -lm
 run_test test_baseband package/baseband/test_baseband.c package/baseband/Sm8250Pcie2Modem.c package/baseband/Sdx55Mhi.c package/baseband/Sdx55Rmtfs.c -Ipackage/baseband
+run_test test_gnss_loc package/baseband/test_gnss_loc.c package/baseband/Sdx55QmiLoc.c -Ipackage/baseband
 run_test test_bt package/bluetooth/test_bt.c -Ipackage/bluetooth
 run_test test_camera package/camera/test_camera.c package/camera/EnumaCameraSensor.c package/camera/Pm8008Regulator.c package/camera/Sm8250Camss.c -Ipackage/camera
 run_test test_ubwc_slots package/display/test_ubwc_slots.c -Ipackage/display
@@ -45,6 +46,7 @@ run_test test_a650_hw_init package/gpu/test_a650_hw_init.c package/gpu/EnumaA650
 run_test test_a650_zap package/gpu/test_a650_zap.c package/gpu/EnumaA650Zap.c -Ipackage/gpu
 run_test test_fastchg package/power/test_fastchg.c package/power/Bq25970Pump.c package/power/Pm8150bPdPhy.c -Ipackage/power
 run_test test_geni_i2c package/power/test_geni_i2c.c package/power/EnumaGeniI2c.c -Ipackage/power
+run_test test_passcode_aks package/keystore/test_passcode_aks.c package/keystore/EnumaPasscodeCore.c -Ipackage/keystore
 run_test test_rtc package/power/test_rtc.c package/power/EnumaRtcCore.c -Ipackage/power
 run_test test_thermal package/power/test_thermal.c package/power/EnumaThermalCore.c -Ipackage/power
 run_test test_sched_policy package/power/test_sched_policy.c -Ipackage/power

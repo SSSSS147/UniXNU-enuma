@@ -13,7 +13,8 @@
 extern "C" IOMemoryDescriptor *enuma_camera_memory(uint32_t type);
 extern "C" int enuma_camera_request(uint32_t selector, uint32_t a, uint32_t b);
 // [0] = service state (1=published, <0 failed), [1] = opens | starts<<8 | maps<<16 | closes<<24
-extern "C" volatile uint32_t enuma_cam_c5_diag[12];
+// [4..11] = report[0..7], [12..15] = parsed_diag[0..3]
+extern "C" volatile uint32_t enuma_cam_c5_diag[16];
 
 namespace {
 void bump_ops(unsigned shift)

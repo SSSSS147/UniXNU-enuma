@@ -148,6 +148,7 @@ def build_board(output, record, headers):
     shutil.copyfile(baseband_dir / "Sm8250Pcie2Modem.h", out / "Sm8250Pcie2Modem.h")
     shutil.copyfile(baseband_dir / "Sdx55Mhi.h", out / "Sdx55Mhi.h")
     shutil.copyfile(baseband_dir / "Sdx55Rmtfs.h", out / "Sdx55Rmtfs.h")
+    shutil.copyfile(baseband_dir / "Sdx55QmiLoc.h", out / "Sdx55QmiLoc.h")
     shutil.copyfile(qcom_bb_dir / "QcomBaseband.h", out / "QcomBaseband.h")
     def call(tag, argv, cwd):
         return run("board-" + tag, argv, cwd, output)
@@ -258,6 +259,7 @@ def build_board(output, record, headers):
     compile_c(record, sensors_dir / "J716fExt4Ro.c", out / "J716fExt4Ro.o", (out,), call)
     compile_c(record, baseband_dir / "Sdx55Mhi.c", out / "Sdx55Mhi.o", (out,), call)
     compile_c(record, baseband_dir / "Sdx55Rmtfs.c", out / "Sdx55Rmtfs.o", (out,), call)
+    compile_c(record, baseband_dir / "Sdx55QmiLoc.c", out / "Sdx55QmiLoc.o", (out,), call)
     amss_bin = DEVICE / ".cache/firmware/ath11k/QCA6390/hw2.0/amss20.bin"
     bdf_bin = DEVICE / ".cache/firmware/ath11k/QCA6390/hw2.0/bd_k81.elf"
     m3_bin = DEVICE / ".cache/firmware/ath11k/QCA6390/hw2.0/m3.bin"
@@ -326,6 +328,7 @@ def build_board(output, record, headers):
                           out / "J716fFat16.o", out / "Sm8250LpassAudio.o",
                           out / "EnumaBasebandDriver.o", out / "coachz_baseband.o",
                           out / "Sm8250Pcie2Modem.o", out / "Sdx55Mhi.o", out / "Sdx55Rmtfs.o",
+                          out / "Sdx55QmiLoc.o",
                           out / "EnumaCameraDriver.o", cam_svc_late, out / "Pm8008Regulator.o",
                           out / "Sm8250Camss.o", out / "EnumaCameraSensor.o",
                           out / "EnumaVenus.o", out / "EnumaVenusCore.o",

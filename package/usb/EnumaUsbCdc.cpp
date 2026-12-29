@@ -120,9 +120,13 @@ extern "C" int enuma_wifi_ath11k_active(void) __attribute__((weak_import));
 extern "C" void enuma_wifi_stack_snapshot(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_wifi_stack_scan_now(void) __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_baseband_diag[8] __attribute__((weak_import));
+extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute__((weak_import));
+extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
+extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
+extern "C" void enuma_aks_get_diag(uint32_t out[6]) __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_cap_diag[12] __attribute__((weak_import));
-extern "C" volatile uint32_t enuma_cam_c5_diag[12] __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_cam_c5_diag[16] __attribute__((weak_import));
 extern "C" uint64_t compressor_pool_size __attribute__((weak_import));
 extern "C" uint32_t compressor_thrashing_threshold_per_10msecs __attribute__((weak_import));
 extern "C" uint32_t compressor_thrashing_min_per_10msecs __attribute__((weak_import));
@@ -3072,6 +3076,19 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
             tx_enqueue_str(c, "WIFI_SCAN not linked\r\n");
         }
         tx_enqueue_str(c, "=== END WIFI-SCAN ===\r\n");
+    } else if (strcmp(cmd, "aks") == 0) {
+        if (&enuma_aks_get_diag) {
+            uint32_t ad[6] = {};
+            enuma_aks_get_diag(ad);
+            char line[128];
+            snprintf(line, sizeof(line),
+                     "AKS init=%u has_pw=%u locked=%u sls=%u bypass=%u gen=%u\r\n",
+                     ad[0], ad[1], ad[2], ad[3], ad[4], ad[5]);
+            tx_enqueue_str(c, line);
+        } else {
+            tx_enqueue_str(c, "AKS unavail\r\n");
+        }
+        tx_enqueue_str(c, "=== END AKS ===\r\n");
     } else if (strcmp(cmd, "bb") == 0) {
         char line[192];
         if (&enuma_baseband_diag) {
@@ -3081,10 +3098,36 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                      enuma_baseband_diag[2], enuma_baseband_diag[3], enuma_baseband_diag[4],
                      enuma_baseband_diag[5], enuma_baseband_diag[6], enuma_baseband_diag[7]);
             tx_enqueue_str(c, line);
+            if (&enuma_baseband_get_probe_line && enuma_baseband_get_probe_line(line, sizeof(line)) > 0) {
+                tx_enqueue_str(c, line);
+                tx_enqueue_str(c, "\r\n");
+            }
+            if (&enuma_gnss_get_diag_line && enuma_gnss_get_diag_line(line, sizeof(line)) > 0) {
+                tx_enqueue_str(c, line);
+                tx_enqueue_str(c, "\r\n");
+            }
         } else {
             tx_enqueue_str(c, "BB not linked\r\n");
         }
         tx_enqueue_str(c, "=== END BB ===\r\n");
+    } else if (strcmp(cmd, "gnss") == 0 || strncmp(cmd, "gnss ", 5) == 0) {
+        char line[192];
+        if (strcmp(cmd, "gnss start") == 0 && &enuma_gnss_self_test) {
+            int rc = enuma_gnss_self_test(1);
+            snprintf(line, sizeof(line), "GNSS_CMD start rc=%d\r\n", rc);
+            tx_enqueue_str(c, line);
+        } else if (strcmp(cmd, "gnss stop") == 0 && &enuma_gnss_self_test) {
+            int rc = enuma_gnss_self_test(0);
+            snprintf(line, sizeof(line), "GNSS_CMD stop rc=%d\r\n", rc);
+            tx_enqueue_str(c, line);
+        }
+        if (&enuma_gnss_get_diag_line && enuma_gnss_get_diag_line(line, sizeof(line)) > 0) {
+            tx_enqueue_str(c, line);
+            tx_enqueue_str(c, "\r\n");
+        } else {
+            tx_enqueue_str(c, "GNSS not linked\r\n");
+        }
+        tx_enqueue_str(c, "=== END GNSS ===\r\n");
     } else if (strcmp(cmd, "sensor") == 0) {
         struct {
             int32_t state; uint8_t slpi_ready, fastrpc_open, qrtr_open, reserved;
@@ -3196,13 +3239,15 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
             }
             if (&enuma_cam_c5_diag) {
                 snprintf(line, sizeof(line),
-                         "CAM_C5 svc=%d ops=0x%08x st=%u seq=%u r0..3=0x%x,0x%x,0x%x,0x%x r4..7=0x%x,0x%x,0x%x,0x%x\r\n",
+                         "CAM_C5 svc=%d ops=0x%08x st=%u seq=%u r0..3=0x%x,0x%x,0x%x,0x%x r4..7=0x%x,0x%x,0x%x,0x%x p0..3=0x%x,0x%x,0x%x,0x%x\r\n",
                          static_cast<int32_t>(enuma_cam_c5_diag[0]),
                          enuma_cam_c5_diag[1], enuma_cam_c5_diag[2], enuma_cam_c5_diag[3],
                          enuma_cam_c5_diag[4], enuma_cam_c5_diag[5],
                          enuma_cam_c5_diag[6], enuma_cam_c5_diag[7],
                          enuma_cam_c5_diag[8], enuma_cam_c5_diag[9],
-                         enuma_cam_c5_diag[10], enuma_cam_c5_diag[11]);
+                         enuma_cam_c5_diag[10], enuma_cam_c5_diag[11],
+                         enuma_cam_c5_diag[12], enuma_cam_c5_diag[13],
+                         enuma_cam_c5_diag[14], enuma_cam_c5_diag[15]);
                 tx_enqueue_str(c, line);
             }
         } else {

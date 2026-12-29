@@ -55,6 +55,7 @@ enuma_ensure_ls_dirs(proc_t p, uint64_t scratch)
         {"/private/var/installd/Library/Caches", 64, 64, 0755},
         {"/private/var/installd/Library/Caches/com.apple.mobile.installd.staging", 64, 64, 0777},
         {"/private/var/installd/Library/MobileInstallation", 64, 64, 0755},
+        {"/private/var/keybags", 0, 0, 0755},
     };
     unsigned created = 0, existed = 0, failed = 0;
 
@@ -1301,6 +1302,39 @@ enuma_ensure_timezone_link(proc_t p, uint64_t scratch)
     printf("enuma timezone link: err=%d\n", err);
 }
 
+static void
+enuma_handle_passcode_reset(proc_t p, uint64_t scratch)
+{
+    uint32_t reset = 0u;
+    if (!PE_parse_boot_argn("enuma-passcode-reset", &reset, sizeof(reset)) || reset == 0u) {
+        return;
+    }
+    /* HARD SAFETY INVARIANT: only remove passcode/keybag & biometric index files.
+     * NEVER touch /private/var/Keychains/* so existing Apple ID / app credentials stay intact. */
+    static const char *const k_targets[] = {
+        "/private/var/keybags/systembag.kb",
+        "/private/var/enuma/fingerprint/protected_config.plist",
+    };
+    unsigned unlinked = 0u, missing = 0u;
+    for (size_t i = 0; i < sizeof(k_targets) / sizeof(k_targets[0]); ++i) {
+        const char *path = k_targets[i];
+        size_t len = strlen(path) + 1u;
+        int32_t result = 0;
+        if (copyout(path, scratch, len) != 0) {
+            continue;
+        }
+        struct unlink_args ua = {.path = scratch};
+        int err = unlink(p, &ua, &result);
+        if (err == 0) {
+            ++unlinked;
+        } else if (err == ENOENT) {
+            ++missing;
+        }
+    }
+    printf("enuma passcode-reset: unlinked=%u missing=%u (Keychains preserved)\n",
+           unlinked, missing);
+}
+
 void enuma_first_boot_prefs_prepare(void *process, uint64_t scratch);
 
 void
@@ -1308,6 +1342,7 @@ enuma_first_boot_prefs_prepare(void *process, uint64_t scratch)
 {
     proc_t p = process;
     int purged = 0;
+    enuma_handle_passcode_reset(p, scratch);
     enuma_purge_legacy_sideload_apps(p, scratch, &purged);
     enuma_drop_ls_csstores_every_boot(p, scratch, purged > 0);
     enuma_clear_stale_icons_cache(p, scratch);

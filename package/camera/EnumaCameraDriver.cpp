@@ -161,7 +161,8 @@ volatile uint32_t enuma_cam_cap_diag[12] = {};
 //   [2] = stream state (EnumaCameraIdle..Failed)
 //   [3] = frames completed (seq)
 //   [4..11] = userspace report[0..7] from EnumaCameraReport
-volatile uint32_t enuma_cam_c5_diag[12] = {};
+//   [12..15] = userspace parsed_diag[0..3] from EnumaCameraReport slots 8..11
+volatile uint32_t enuma_cam_c5_diag[16] = {};
 }
 
 namespace {
@@ -1760,6 +1761,9 @@ extern "C" int enuma_camera_request(uint32_t selector, uint32_t a, uint32_t b)
     case EnumaCameraReport:
         if (a < 8u) {
             g_c5_ctl->report[a] = b;
+            enuma_cam_c5_diag[4u + a] = b;
+        } else if (a < 12u) {
+            g_c5_ctl->parsed_diag[a - 8u] = b;
             enuma_cam_c5_diag[4u + a] = b;
         }
         return 0;

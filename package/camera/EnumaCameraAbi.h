@@ -35,7 +35,7 @@ enum {
     EnumaCameraStart       = 0,  /* no scalars: power front OV8856 and stream */
     EnumaCameraStop        = 1,  /* no scalars: stop stream and reverse power-down */
     EnumaCameraSetExposure = 2,  /* scalars: coarse_lines, gain_code (0,0 = auto) */
-    EnumaCameraReport      = 3,  /* scalars: slot 0..7, value (C6 uses 0..3, C7 uses 4..7) */
+    EnumaCameraReport      = 3,  /* scalars: slot 0..11, value (C6 uses 0..3, C7 uses 4..7, parsed_diag uses 8..11) */
 };
 
 enum {
@@ -75,6 +75,9 @@ typedef struct {
     volatile uint32_t manual_gain;
     volatile uint32_t frame_bytes;
     volatile uint32_t report[8];
+    volatile uint32_t parsed_diag[4];
+    volatile uint32_t active_camera;
+    volatile uint32_t bayer_order;
 } EnumaCameraControl;
 
 #endif /* ENUMA_CAMERA_ABI_H */

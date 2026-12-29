@@ -89,7 +89,7 @@
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "944ff3cc019c987068d9506697c2aaa6ae618c0383925e8ce3bb1aa308601753",
+      "sha256": "663259c2a05638b6dead7d9e58c5388532e37a68ee71fa3b9f46b7c609db19e0",
       "bytes": 193442
     },
     {
@@ -634,7 +634,7 @@
         },
         {
           "path": "profiles/enuma/keystore.py",
-          "sha256": "61319f5c5eed3da5c1f6f26c234013a06c72d74d7796a7ef9cf518e2934cce0e",
+          "sha256": "bdaf95bd11893d1b26e32d5d467cf1a7cbfed66bc37bbdc31aed8487d595325c",
           "kind": "source"
         },
         {
@@ -671,13 +671,23 @@
           "kind": "source"
         },
         {
-          "path": "/mnt/d/Code/PortingiOS/UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp",
-          "sha256": "a39c1d84d56afebdbb9ea41b5ddc3f42031b811a938c660520c561128cbbd12f",
+          "path": "package/keystore/NativeKeyStoreEvents.cpp",
+          "sha256": "b721f98cb67ad38610a8246481936fe32ec50dca23b9449672a075f5b1db9de9",
+          "kind": "source"
+        },
+        {
+          "path": "package/keystore/EnumaPasscodeCore.h",
+          "sha256": "06664c367cc88bd417584c747bdc0b316464399682b3bb5bd2906d54edcc3aa3",
+          "kind": "source"
+        },
+        {
+          "path": "package/keystore/EnumaPasscodeCore.c",
+          "sha256": "e723a40e18a5d6757d4a1c04d86461d9db00befb10719981694eac4887b9c613",
           "kind": "source"
         },
         {
           "path": "package/EnumaKeyStoreProbe.cpp",
-          "sha256": "fe5381ec2789633d7f0167a869b446cdbfab19af978bf8f2a03ca858f3f8e859",
+          "sha256": "8ad123716629401db28c6c317beb897179df0d0cbf585d869e378ad0452eaebb",
           "kind": "source"
         },
         {
@@ -3022,7 +3032,7 @@
         },
         {
           "path": "package/EnumaFirstBootPrefs.c",
-          "sha256": "5f9e02c33456ab78787509fa40d3c0081f198a8dea31a26530e2eb6c7ade392c",
+          "sha256": "517072c4d09f6f7ebe16042e53ffde12b830a86c24b5c0b6483bbb4687bec118",
           "kind": "source"
         }
       ],
@@ -5025,7 +5035,7 @@
         {
           "path": "package/camera/EnumaCameraDriver.cpp",
           "kind": "source",
-          "sha256": "fcbf13ed6ad9d096df9f9e35bac00fa21823f7c88625595b4d70f281b676ebf6"
+          "sha256": "6d7c23655f6f2eb79da3da9ffc7b6a9f6e7eadd6618fbca46ed88e52b0ab4aae"
         },
         {
           "path": "package/video/EnumaVenusCore.h",
@@ -5229,6 +5239,16 @@
           "path": "package/power/EnumaThermalCore.c",
           "kind": "source",
           "sha256": "344473960df4e88196aeaa11377ab8b6abe8b85d309e4f2f036448e72861d51b"
+        },
+        {
+          "path": "package/baseband/Sdx55QmiLoc.h",
+          "kind": "source",
+          "sha256": "6a53d41abf04507cc92fbdae8f8e5bdd3f1dbb73dc805e2ec195298a55a7e51f"
+        },
+        {
+          "path": "package/baseband/Sdx55QmiLoc.c",
+          "kind": "source",
+          "sha256": "221a167c3fdd6be94241cd9d0e84985c4015a6f29a55a83d5e1dcb114de60d04"
         }
       ],
       "outputs": [

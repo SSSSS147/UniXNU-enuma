@@ -54,6 +54,7 @@ static _Atomic uint32_t gCallsInit = 0u;
 static _Atomic uint32_t gCallsAdd = 0u;
 static _Atomic uint32_t gCallsInfos = 0u;
 static _Atomic uint32_t gCallsShared = 0u;
+static _Atomic uint32_t gParsedDiag[4] = {}; /* p0..3 reported via EnumaCameraReport slots 8..11 */
 static _Atomic uint32_t gDumpBudget = 12u;
 static _Atomic uint32_t gVendorInitHooked = 0u;
 static _Atomic uint32_t gVendorKickDone = 0u;
@@ -64,15 +65,27 @@ static _Atomic uint32_t gVendorHooked = 0u;
 static _Atomic uint32_t gBackingsHooked = 0u;
 static _Atomic uint32_t gVideoDevHooked = 0u;
 static _Atomic uint32_t gParsedCfgHooked = 0u;
+static _Atomic uint32_t gFmtHooked = 0u;
 
 static void (*gOrigHandleChanged)(id, SEL, id) = NULL;
 static id (*gOrigVendorInit)(id, SEL, void *, void *, id) = NULL;
 static id (*gOrigCopyDeviceWithID)(id, SEL, id, int, BOOL, int *) = NULL;
+static id (*gOrigCopyStreamsWithPos)(id, SEL, id, id, BOOL, id, BOOL, int *) = NULL;
 static id (*gOrigParsedCfgInit)(id, SEL, id, BOOL, id) = NULL;
 static id (*gOrigBackingsInit)(id, SEL, NSArray *, NSDictionary *, NSDictionary *, NSDictionary *) = NULL;
 static void (*gOrigBackingsAdd)(id, SEL, NSArray *) = NULL;
+static void (*gOrigBackingsUpdate)(id, SEL, NSDictionary *) = NULL;
 static NSArray *(*gOrigBackingsInfos)(id, SEL) = NULL;
 static BOOL (*gOrigIsExternalVariant)(id, SEL) = NULL;
+static NSArray *(*gOrigSessionPresets)(id, SEL) = NULL;
+static BOOL (*gOrigCapturesStills)(id, SEL) = NULL;
+static BOOL (*gOrigIsDefaultActive)(id, SEL) = NULL;
+static void *(*gOrigCopyXPCEncoding)(id, SEL) = NULL;
+
+static NSArray *enuma_default_session_presets(void);
+static Ivar enuma_find_format_dict_ivar(id fmt);
+static BOOL enuma_enrich_single_format(id fmt, BOOL setDefault);
+static BOOL enuma_enrich_format_dicts(NSArray *formats);
 
 static void c7_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void c7_logf(const char *fmt, ...)
@@ -133,6 +146,9 @@ static void c7_report_all(void)
         c7_report_conn(gReportConn, 5u, atomic_load(&gRemapHits));
         c7_report_conn(gReportConn, 6u, sum);
         c7_report_conn(gReportConn, 7u, r7);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            c7_report_conn(gReportConn, 8u + i, atomic_load(&gParsedDiag[i]));
+        }
     }
     pthread_mutex_unlock(&gReportLock);
 }
@@ -322,11 +338,45 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
         }
         NSNumber *curType = attrs[@"DeviceType"];
         NSNumber *curPos = attrs[@"Position"];
+        if (attrs[@"DeviceType"] == nil) {
+            /* preserve */
+        }
         NSArray *origFmts = [dict[@"Formats"] isKindOfClass:[NSArray class]] ? (NSArray *)dict[@"Formats"] : nil;
+        const BOOL enriched = origFmts ? enuma_enrich_format_dicts(origFmts) : NO;
+        {
+            uint32_t fcnt = origFmts ? (uint32_t)(origFmts.count > 255u ? 255u : origFmts.count) : 0u;
+            uint32_t fflags = 0u;
+            if (dict[@"DefaultActiveFormat"] != nil) fflags |= (1u << 10);
+            if (enriched) fflags |= (1u << 11);
+            if (origFmts && origFmts.count > 0) {
+                id f0 = origFmts[0];
+                Ivar fdIv = enuma_find_format_dict_ivar(f0);
+                if (fdIv) {
+                    void *fdPtr = *(void **)((char *)(__bridge void *)f0 + ivar_getOffset(fdIv));
+                    id fdObj = (__bridge id)fdPtr;
+                    if ([fdObj isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *fd = (NSDictionary *)fdObj;
+                        id pr = fd[@"AVCaptureSessionPresets"];
+                        if ([pr isKindOfClass:[NSArray class]] && [(NSArray *)pr containsObject:@"AVCaptureSessionPresetPhoto"]) {
+                            fflags |= (1u << 8);
+                        }
+                        id daf = fd[@"DefaultActiveFormat"];
+                        if ([daf isKindOfClass:[NSNumber class]] && [(NSNumber *)daf boolValue]) {
+                            fflags |= (1u << 9);
+                        }
+                    }
+                }
+            }
+            id stAttr = attrs[@"SourceType"];
+            if ([stAttr isKindOfClass:[NSNumber class]]) {
+                fflags |= (((uint32_t)[(NSNumber *)stAttr intValue] & 0xFu) << 12);
+            }
+            atomic_store(&gParsedDiag[2], fcnt | fflags);
+        }
         const BOOL needPair = origFmts ? enuma_formats_need_420f_pairing(origFmts) : NO;
         if ([curType isKindOfClass:[NSNumber class]] && curType.intValue == 2 &&
             [curPos isKindOfClass:[NSNumber class]] && curPos.intValue == 1 &&
-            !needPair) {
+            !needPair && !enriched) {
             if (result) [result addObject:entry];
             continue;
         }
@@ -340,6 +390,18 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
         NSMutableDictionary *newAttrs = [attrs mutableCopy];
         newAttrs[@"DeviceType"] = @2; /* BuiltInWideAngleCamera */
         newAttrs[@"Position"] = @1;   /* Back: Camera.app default on iPad7,1 */
+        if (newAttrs[@"SourceType"] == nil) {
+            newAttrs[@"SourceType"] = @1; /* kFigCaptureSourceType_Camera */
+        }
+        if (newAttrs[@"Hidden"] == nil) {
+            newAttrs[@"Hidden"] = @NO;
+        }
+        if (newAttrs[@"HEIF"] == nil) {
+            newAttrs[@"HEIF"] = @YES;
+        }
+        if (newAttrs[@"HEVC"] == nil) {
+            newAttrs[@"HEVC"] = @YES;
+        }
         NSMutableDictionary *newDict = [dict mutableCopy];
         newDict[@"Attributes"] = newAttrs;
         if (needPair) {
@@ -404,13 +466,18 @@ static id hook_copyDeviceWithID(id self, SEL _cmd, id deviceID, int clientID, BO
     uint32_t prev = 0u;
     if (match) {
         prev = atomic_fetch_or(&gHookStage, 0x1000u);
+        atomic_fetch_or(&gParsedDiag[3], (1u << 16));
     }
     id ret = gOrigCopyDeviceWithID ? gOrigCopyDeviceWithID(self, _cmd, deviceID, clientID, inform, errOut) : nil;
     if (match) {
         if (ret) {
             prev |= atomic_fetch_or(&gHookStage, 0x4000u);
+            atomic_fetch_or(&gParsedDiag[3], (1u << 17));
         } else {
-            c7_logf("copyDeviceWithID nil err=%d", errOut ? *errOut : 0);
+            int err = errOut ? *errOut : -1;
+            uint32_t cur = atomic_load(&gParsedDiag[3]);
+            atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)err & 0xFFFFu));
+            c7_logf("copyDeviceWithID nil err=%d", err);
         }
         if ((prev & 0x5000u) != 0x5000u) {
             c7_report_all();
@@ -419,22 +486,156 @@ static id hook_copyDeviceWithID(id self, SEL _cmd, id deviceID, int clientID, BO
     return ret;
 }
 
+static id hook_copyStreamsWithPositions(id self, SEL _cmd, id positions, id deviceTypes, BOOL allowLoss, id device, BOOL reqCtrl, int *errOut)
+{
+    BOOL isOurs = NO;
+    if (device) {
+        SEL idSel = sel_registerName("deviceID");
+        if ([device respondsToSelector:idSel]) {
+            id devId = ((id (*)(id, SEL))objc_msgSend)(device, idSel);
+            isOurs = enuma_str_matches_camera(devId);
+        }
+    }
+    if (isOurs) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 18));
+        id ret = gOrigCopyStreamsWithPos ? gOrigCopyStreamsWithPos(self, _cmd, positions, deviceTypes, allowLoss, device, reqCtrl, errOut) : nil;
+        if (![ret isKindOfClass:[NSArray class]] || [(NSArray *)ret count] == 0) {
+            SEL streamsSel = sel_registerName("streams");
+            if ([device respondsToSelector:streamsSel]) {
+                id allStreams = ((id (*)(id, SEL))objc_msgSend)(device, streamsSel);
+                if ([allStreams isKindOfClass:[NSArray class]] && [(NSArray *)allStreams count] > 0) {
+                    atomic_fetch_or(&gParsedDiag[3], (1u << 19));
+                    if (errOut) *errOut = 0;
+                    c7_report_all();
+                    return [allStreams copy];
+                }
+            }
+        }
+        if (errOut && *errOut != 0) {
+            uint32_t cur = atomic_load(&gParsedDiag[3]);
+            atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)(*errOut) & 0xFFFFu));
+        }
+        c7_report_all();
+        return ret;
+    }
+    return gOrigCopyStreamsWithPos ? gOrigCopyStreamsWithPos(self, _cmd, positions, deviceTypes, allowLoss, device, reqCtrl, errOut) : nil;
+}
+
 static id hook_parsedCfgInit(id self, SEL _cmd, id sessionCfg, BOOL clientSetsTime, id restrictions)
 {
     uint32_t prev = atomic_fetch_or(&gHookStage, 0x8000u);
+    uint32_t p0 = atomic_load(&gParsedDiag[0]);
+    uint32_t calls = ((p0 & 0xFFu) + 1u);
+    if (calls > 255u) calls = 255u;
+    p0 = (p0 & ~0xFFu) | calls;
+
+    if (restrictions && [restrictions respondsToSelector:sel_registerName("allowAllConfigurations")]) {
+        if (((BOOL (*)(id, SEL))objc_msgSend)(restrictions, sel_registerName("allowAllConfigurations"))) {
+            p0 |= (1u << 11);
+        }
+    }
+
+    uint32_t p1 = atomic_load(&gParsedDiag[1]);
+    if (sessionCfg && [sessionCfg respondsToSelector:sel_registerName("connectionConfigurations")]) {
+        NSArray *conns = ((id (*)(id, SEL))objc_msgSend)(sessionCfg, sel_registerName("connectionConfigurations"));
+        if ([conns isKindOfClass:[NSArray class]] && conns.count > 0) {
+            p0 |= (1u << 12);
+            uint32_t ccnt = (conns.count > 255u) ? 255u : (uint32_t)conns.count;
+            uint32_t firstPacked = ccnt;
+            BOOL capturedFirst = NO;
+            for (id conn in conns) {
+                uint32_t mt = 0u;
+                if ([conn respondsToSelector:sel_registerName("mediaType")]) {
+                    mt = ((uint32_t (*)(id, SEL))objc_msgSend)(conn, sel_registerName("mediaType"));
+                }
+                const BOOL isVide = (mt == 0x76696465u); /* 'vide' */
+                if (isVide) p0 |= (1u << 13);
+
+                uint32_t srcType = 0u, srcDevType = 0u, srcPos = 0u, sinkType = 0u;
+                BOOL hasFmt = NO;
+                id srcCfg = [conn respondsToSelector:sel_registerName("sourceConfiguration")] ?
+                            ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("sourceConfiguration")) : nil;
+                if (srcCfg) {
+                    if ([srcCfg respondsToSelector:sel_registerName("sourceType")]) {
+                        srcType = ((uint32_t (*)(id, SEL))objc_msgSend)(srcCfg, sel_registerName("sourceType"));
+                    }
+                    if ([srcCfg respondsToSelector:sel_registerName("sourceDeviceType")]) {
+                        srcDevType = ((uint32_t (*)(id, SEL))objc_msgSend)(srcCfg, sel_registerName("sourceDeviceType"));
+                    }
+                    if ([srcCfg respondsToSelector:sel_registerName("sourcePosition")]) {
+                        srcPos = ((uint32_t (*)(id, SEL))objc_msgSend)(srcCfg, sel_registerName("sourcePosition"));
+                    }
+                    if ([srcCfg respondsToSelector:sel_registerName("requiredFormat")]) {
+                        hasFmt = (((id (*)(id, SEL))objc_msgSend)(srcCfg, sel_registerName("requiredFormat")) != nil);
+                    }
+                    if (srcType == 1u) p0 |= (1u << 14);
+                    if (hasFmt) p0 |= (1u << 16);
+                }
+                id sinkCfg = [conn respondsToSelector:sel_registerName("sinkConfiguration")] ?
+                             ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("sinkConfiguration")) : nil;
+                if (sinkCfg && [sinkCfg respondsToSelector:sel_registerName("sinkType")]) {
+                    sinkType = ((uint32_t (*)(id, SEL))objc_msgSend)(sinkCfg, sel_registerName("sinkType"));
+                    if (sinkType == 1u || sinkType == 10u) p0 |= (1u << 15);
+                }
+                if (!capturedFirst && (isVide || srcType == 1u)) {
+                    firstPacked = ccnt | ((srcType & 0xFu) << 8) | ((srcDevType & 0x1Fu) << 12) |
+                                  ((srcPos & 0x3u) << 17) | ((sinkType & 0x1Fu) << 19) |
+                                  (isVide ? (1u << 24) : 0u) | (hasFmt ? (1u << 25) : 0u);
+                    capturedFirst = YES;
+                }
+            }
+            p1 = firstPacked;
+        } else {
+            uint32_t cfgId = 0u, srcCnt = 0u, presetCode = 0u;
+            if ([sessionCfg respondsToSelector:sel_registerName("configurationID")]) {
+                cfgId = (uint32_t)(((long long (*)(id, SEL))objc_msgSend)(sessionCfg, sel_registerName("configurationID")) & 0xFF);
+            }
+            if ([sessionCfg respondsToSelector:sel_registerName("sourceConfigurations")]) {
+                NSArray *srcs = ((id (*)(id, SEL))objc_msgSend)(sessionCfg, sel_registerName("sourceConfigurations"));
+                if ([srcs isKindOfClass:[NSArray class]]) {
+                    srcCnt = (srcs.count > 255u) ? 255u : (uint32_t)srcs.count;
+                }
+            }
+            if ([sessionCfg respondsToSelector:sel_registerName("sessionPreset")]) {
+                id pre = ((id (*)(id, SEL))objc_msgSend)(sessionCfg, sel_registerName("sessionPreset"));
+                if ([pre isKindOfClass:[NSString class]]) {
+                    NSString *ps = (NSString *)pre;
+                    if ([ps isEqualToString:@"AVCaptureSessionPresetHigh"]) presetCode = 1u;
+                    else if ([ps isEqualToString:@"AVCaptureSessionPresetPhoto"]) presetCode = 2u;
+                    else if ([ps isEqualToString:@"AVCaptureSessionPresetInputPriority"]) presetCode = 3u;
+                    else if ([ps isEqualToString:@"AVCaptureSessionPreset1920x1080"]) presetCode = 4u;
+                    else if ([ps isEqualToString:@"AVCaptureSessionPreset1280x720"]) presetCode = 5u;
+                    else presetCode = 6u;
+                }
+            }
+            p1 = (cfgId & 0xFFu) | ((srcCnt & 0xFFu) << 8) | ((presetCode & 0xFu) << 16) |
+                 ((conns == nil) ? (1u << 20) : 0u);
+        }
+    }
+
     id ret = gOrigParsedCfgInit ? gOrigParsedCfgInit(self, _cmd, sessionCfg, clientSetsTime, restrictions) : nil;
     if (ret) {
+        p0 |= (1u << 8);
+        SEL emptySel = sel_registerName("empty");
+        if ([ret respondsToSelector:emptySel] && ((BOOL (*)(id, SEL))objc_msgSend)(ret, emptySel)) {
+            p0 |= (1u << 10);
+        }
         SEL camSel = sel_registerName("parsedCameraSourceConfigurations");
         if ([ret respondsToSelector:camSel]) {
             NSArray *cams = ((id (*)(id, SEL))objc_msgSend)(ret, camSel);
             if ([cams isKindOfClass:[NSArray class]] && cams.count > 0) {
+                p0 |= (1u << 17);
                 prev |= atomic_fetch_or(&gHookStage, 0x10000u);
             }
         }
+    } else {
+        p0 |= (1u << 9);
     }
-    if ((prev & 0x18000u) != 0x18000u) {
-        c7_report_all();
-    }
+
+    atomic_store(&gParsedDiag[0], p0);
+    atomic_store(&gParsedDiag[1], p1);
+    c7_report_all();
+    (void)prev;
     return ret;
 }
 
@@ -481,6 +682,37 @@ static void hook_backingsAdd(id self, SEL _cmd, NSArray *infos)
     }
 }
 
+static void hook_backingsUpdate(id self, SEL _cmd, NSDictionary *entriesByID)
+{
+    atomic_fetch_or(&gHookStage, 0x100u);
+    atomic_fetch_add(&gCallsAdd, 1u);
+    if (![entriesByID isKindOfClass:[NSDictionary class]] || entriesByID.count == 0) {
+        if (gOrigBackingsUpdate) gOrigBackingsUpdate(self, _cmd, entriesByID);
+        return;
+    }
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:entriesByID.count];
+    BOOL anyChanged = NO;
+    for (id key in entriesByID) {
+        id val = entriesByID[key];
+        BOOL changed = NO;
+        if ([val isKindOfClass:[NSDictionary class]]) {
+            NSArray *mapped = enuma_remap_source_infos(@[val], "backingsUpdate", &changed);
+            out[key] = (mapped && mapped.count > 0) ? mapped[0] : val;
+        } else if ([val isKindOfClass:[NSArray class]]) {
+            out[key] = enuma_remap_source_infos((NSArray *)val, "backingsUpdate", &changed);
+        } else {
+            out[key] = val;
+        }
+        if (changed) anyChanged = YES;
+    }
+    if (gOrigBackingsUpdate) {
+        gOrigBackingsUpdate(self, _cmd, anyChanged ? out : entriesByID);
+    }
+    if (anyChanged) {
+        c7_report_all();
+    }
+}
+
 static NSArray *hook_backingsInfos(id self, SEL _cmd)
 {
     const uint32_t prev = atomic_fetch_or(&gHookStage, 0x200u);
@@ -514,6 +746,308 @@ static BOOL hook_isExternalVariant(id self, SEL _cmd)
                     return YES;
                 }
             }
+        }
+    }
+    return NO;
+}
+
+static NSArray *enuma_default_session_presets(void)
+{
+    static NSArray *sDefaultPresets = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sDefaultPresets = @[
+            @"AVCaptureSessionPresetPhoto",
+            @"AVCaptureSessionPresetPhoto2592x1936",
+            @"AVCaptureSessionPresetHigh",
+            @"AVCaptureSessionPresetHigh60",
+            @"AVCaptureSessionPresetMedium",
+            @"AVCaptureSessionPresetLow",
+            @"AVCaptureSessionPreset3840x2160",
+            @"AVCaptureSessionPreset1920x1080",
+            @"AVCaptureSessionPreset1280x720",
+            @"AVCaptureSessionPresetiFrame1280x720",
+            @"AVCaptureSessionPresetiFrame960x540",
+            @"AVCaptureSessionPreset640x480",
+            @"AVCaptureSessionPreset352x288",
+            @"AVCaptureSessionPresetInputPriority",
+        ];
+    });
+    return sDefaultPresets;
+}
+
+static Ivar enuma_find_format_dict_ivar(id fmt)
+{
+    if (!fmt) return NULL;
+    Ivar iv = class_getInstanceVariable(object_getClass(fmt), "_formatDictionary");
+    if (!iv) {
+        Class bfmt = objc_getClass("FigCaptureSourceFormat");
+        if (bfmt) iv = class_getInstanceVariable(bfmt, "_formatDictionary");
+    }
+    return iv;
+}
+
+static BOOL enuma_enrich_single_format(id fmt, BOOL setDefault)
+{
+    Ivar iv = enuma_find_format_dict_ivar(fmt);
+    if (!iv) return NO;
+    void **slot = (void **)((char *)(__bridge void *)fmt + ivar_getOffset(iv));
+    void *oldPtr = *slot;
+    id raw = (__bridge id)oldPtr;
+    if (![raw isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *orig = (NSDictionary *)raw;
+
+    BOOL changed = NO;
+    NSMutableDictionary *d = nil;
+    NSArray *defaults = enuma_default_session_presets();
+
+    id existingPresets = orig[@"AVCaptureSessionPresets"];
+    if (![existingPresets isKindOfClass:[NSArray class]] ||
+        ![(NSArray *)existingPresets containsObject:@"AVCaptureSessionPresetPhoto"]) {
+        if (!d) d = [orig mutableCopy];
+        if ([existingPresets isKindOfClass:[NSArray class]] && [(NSArray *)existingPresets count] > 0) {
+            NSMutableArray *merged = [(NSArray *)existingPresets mutableCopy];
+            for (NSString *p in defaults) {
+                if (![merged containsObject:p]) [merged addObject:p];
+            }
+            d[@"AVCaptureSessionPresets"] = [merged copy];
+        } else {
+            d[@"AVCaptureSessionPresets"] = defaults;
+        }
+        changed = YES;
+    }
+
+    if (orig[@"CaptureStillsFromVideoStream"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"CaptureStillsFromVideoStream"] = @YES;
+        changed = YES;
+    }
+
+    if (!setDefault) {
+        id curDef = orig[@"DefaultActiveFormat"];
+        if (curDef == nil || ([curDef isKindOfClass:[NSNumber class]] && [(NSNumber *)curDef boolValue])) {
+            if (!d) d = [orig mutableCopy];
+            d[@"DefaultActiveFormat"] = @NO;
+            changed = YES;
+        }
+    } else if (orig[@"DefaultActiveFormat"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"DefaultActiveFormat"] = @YES;
+        changed = YES;
+    }
+
+    if (orig[@"IrisSupported"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"IrisSupported"] = @YES;
+        changed = YES;
+    }
+
+    if (orig[@"HighPhotoQualitySupported"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"HighPhotoQualitySupported"] = @YES;
+        changed = YES;
+    }
+
+    if (orig[@"AutoFocusSystem"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"AutoFocusSystem"] = @0;
+        changed = YES;
+    }
+
+    if (orig[@"VideoFieldOfView"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"VideoFieldOfView"] = @65.0f;
+        changed = YES;
+    }
+
+    if (orig[@"MinISO"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"MinISO"] = @50.0f;
+        changed = YES;
+    }
+    if (orig[@"MaxISO"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"MaxISO"] = @1600.0f;
+        changed = YES;
+    }
+    if (orig[@"MinExposureDuration"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"MinExposureDuration"] = @1000;
+        changed = YES;
+    }
+    if (orig[@"MaxExposureDuration"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"MaxExposureDuration"] = @100000;
+        changed = YES;
+    }
+
+    if (orig[@"VideoMinFrameRate"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"VideoMinFrameRate"] = @1;
+        changed = YES;
+    }
+    if (orig[@"VideoMaxFrameRate"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"VideoMaxFrameRate"] = @30;
+        changed = YES;
+    }
+    if (orig[@"VideoDefaultMinFrameRate"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"VideoDefaultMinFrameRate"] = @15;
+        changed = YES;
+    }
+    if (orig[@"VideoDefaultMaxFrameRate"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"VideoDefaultMaxFrameRate"] = @30;
+        changed = YES;
+    }
+
+    if (orig[@"VideoDefaultMinFrameRatesForPresets"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        NSMutableDictionary *minMap = [NSMutableDictionary dictionaryWithCapacity:defaults.count];
+        for (NSString *p in defaults) minMap[p] = @15;
+        d[@"VideoDefaultMinFrameRatesForPresets"] = [minMap copy];
+        changed = YES;
+    }
+    if (orig[@"VideoDefaultMaxFrameRatesForPresets"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        NSMutableDictionary *maxMap = [NSMutableDictionary dictionaryWithCapacity:defaults.count];
+        for (NSString *p in defaults) maxMap[p] = @30;
+        d[@"VideoDefaultMaxFrameRatesForPresets"] = [maxMap copy];
+        changed = YES;
+    }
+
+    id wObj = orig[@"Width"];
+    id hObj = orig[@"Height"];
+    NSNumber *w = [wObj isKindOfClass:[NSNumber class]] ? (NSNumber *)wObj : @1632;
+    NSNumber *h = [hObj isKindOfClass:[NSNumber class]] ? (NSNumber *)hObj : @1224;
+
+    if (orig[@"SensorWidth"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"SensorWidth"] = w;
+        changed = YES;
+    }
+    if (orig[@"SensorHeight"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"SensorHeight"] = h;
+        changed = YES;
+    }
+
+    if (orig[@"HighResStillImageDimensions"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"HighResStillImageDimensions"] = @[ @{ @"Width": w, @"Height": h } ];
+        changed = YES;
+    }
+
+    if (orig[@"Name"] == nil) {
+        if (!d) d = [orig mutableCopy];
+        d[@"Name"] = [NSString stringWithFormat:@"enuma-%@x%@", w, h];
+        changed = YES;
+    }
+
+    if (changed && d) {
+        NSDictionary *newDict = [d copy];
+        void *newPtr = (__bridge_retained void *)newDict;
+        *slot = newPtr;
+        if (oldPtr && oldPtr != newPtr) {
+            CFRelease(oldPtr);
+        }
+    }
+    return changed;
+}
+
+static BOOL enuma_enrich_format_dicts(NSArray *formats)
+{
+    if (![formats isKindOfClass:[NSArray class]] || formats.count == 0) return NO;
+    SEL fmtSel = sel_registerName("format");
+    BOOL anyChanged = NO;
+    BOOL assignedDefault = NO;
+    for (id fmt in formats) {
+        uint32_t pix = [fmt respondsToSelector:fmtSel] ? ((uint32_t (*)(id, SEL))objc_msgSend)(fmt, fmtSel) : 0u;
+        uint32_t ovr = 0u;
+        Ivar ovrIv = class_getInstanceVariable(object_getClass(fmt), "_pixelFormatOverride");
+        if (ovrIv) {
+            ovr = *(uint32_t *)((char *)(__bridge void *)fmt + ivar_getOffset(ovrIv));
+        }
+        BOOL setDefault = NO;
+        if (!assignedDefault && pix == kEnumaPixFmt420v && ovr == 0u) {
+            setDefault = YES;
+            assignedDefault = YES;
+        }
+        if (enuma_enrich_single_format(fmt, setDefault)) {
+            anyChanged = YES;
+        }
+    }
+    return anyChanged;
+}
+
+/* copyXPCEncoding returns a +1 xpc_object_t; keep void * so ARC never retains/releases it. */
+static void *hook_copyXPCEncoding(id self, SEL _cmd)
+{
+    SEL fmtSel = sel_registerName("format");
+    uint32_t pix = [self respondsToSelector:fmtSel] ? ((uint32_t (*)(id, SEL))objc_msgSend)(self, fmtSel) : 0u;
+    uint32_t ovr = 0u;
+    Ivar ovrIv = class_getInstanceVariable(object_getClass(self), "_pixelFormatOverride");
+    if (ovrIv) {
+        ovr = *(uint32_t *)((char *)(__bridge void *)self + ivar_getOffset(ovrIv));
+    }
+    BOOL keepDef = (pix == kEnumaPixFmt420v && ovr == 0u);
+    if (keepDef) {
+        Ivar fdIv = enuma_find_format_dict_ivar(self);
+        if (fdIv) {
+            id raw = (__bridge id)(*(void **)((char *)(__bridge void *)self + ivar_getOffset(fdIv)));
+            if ([raw isKindOfClass:[NSDictionary class]]) {
+                id curDef = ((NSDictionary *)raw)[@"DefaultActiveFormat"];
+                if ([curDef isKindOfClass:[NSNumber class]] && ![(NSNumber *)curDef boolValue]) {
+                    keepDef = NO;
+                }
+            }
+        }
+    }
+    (void)enuma_enrich_single_format(self, keepDef);
+    return gOrigCopyXPCEncoding ? gOrigCopyXPCEncoding(self, _cmd) : NULL;
+}
+
+static NSArray *hook_sessionPresets(id self, SEL _cmd)
+{
+    NSArray *orig = gOrigSessionPresets ? gOrigSessionPresets(self, _cmd) : nil;
+    if ([orig isKindOfClass:[NSArray class]] && [orig containsObject:@"AVCaptureSessionPresetPhoto"]) {
+        return orig;
+    }
+    NSArray *defaults = enuma_default_session_presets();
+    if ([orig isKindOfClass:[NSArray class]] && orig.count > 0) {
+        NSMutableArray *merged = [orig mutableCopy];
+        for (NSString *p in defaults) {
+            if (![merged containsObject:p]) [merged addObject:p];
+        }
+        return [merged copy];
+    }
+    return defaults;
+}
+
+static BOOL hook_capturesStills(id self, SEL _cmd)
+{
+    if (gOrigCapturesStills && gOrigCapturesStills(self, _cmd)) {
+        return YES;
+    }
+    return YES;
+}
+
+static BOOL hook_isDefaultActive(id self, SEL _cmd)
+{
+    if (gOrigIsDefaultActive && gOrigIsDefaultActive(self, _cmd)) {
+        return YES;
+    }
+    Ivar ovrIv = class_getInstanceVariable(object_getClass(self), "_pixelFormatOverride");
+    if (ovrIv) {
+        uint32_t ovr = *(uint32_t *)((char *)(__bridge void *)self + ivar_getOffset(ovrIv));
+        if (ovr != 0u) return NO;
+    }
+    SEL fmtSel = sel_registerName("format");
+    if ([self respondsToSelector:fmtSel]) {
+        uint32_t pix = ((uint32_t (*)(id, SEL))objc_msgSend)(self, fmtSel);
+        if (pix == kEnumaPixFmt420v) {
+            return YES;
         }
     }
     return NO;
@@ -568,8 +1102,12 @@ static void try_install_hooks(void)
                 if (mCopy) {
                     gOrigCopyDeviceWithID = (id (*)(id, SEL, id, int, BOOL, int *))method_setImplementation(mCopy, (IMP)hook_copyDeviceWithID);
                 }
-                c7_logf("hooked BWFigCaptureDeviceVendor m=%d init=%d copy=%d",
-                        m != NULL ? 1 : 0, mInitV != NULL ? 1 : 0, mCopy != NULL ? 1 : 0);
+                Method mCopyStreams = class_getInstanceMethod(cls, sel_registerName("_copyStreamsWithPositions:deviceTypes:allowsStreamControlLoss:forDevice:requestControl:error:"));
+                if (mCopyStreams) {
+                    gOrigCopyStreamsWithPos = (id (*)(id, SEL, id, id, BOOL, id, BOOL, int *))method_setImplementation(mCopyStreams, (IMP)hook_copyStreamsWithPositions);
+                }
+                c7_logf("hooked BWFigCaptureDeviceVendor m=%d init=%d copy=%d streams=%d",
+                        m != NULL ? 1 : 0, mInitV != NULL ? 1 : 0, mCopy != NULL ? 1 : 0, mCopyStreams != NULL ? 1 : 0);
                 uint32_t kexp = 0u;
                 if (mInitV && atomic_compare_exchange_strong(&gVendorKickDone, &kexp, 1u)) {
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -603,6 +1141,10 @@ static void try_install_hooks(void)
                 if (mAdd) {
                     gOrigBackingsAdd = (void (*)(id, SEL, NSArray *))method_setImplementation(mAdd, (IMP)hook_backingsAdd);
                     ++ok;
+                }
+                Method mUpd = class_getInstanceMethod(cls, sel_registerName("updateSourceInfoDictionariesWithEntriesByDeviceIDs:"));
+                if (mUpd) {
+                    gOrigBackingsUpdate = (void (*)(id, SEL, NSDictionary *))method_setImplementation(mUpd, (IMP)hook_backingsUpdate);
                 }
                 Method mInfos = class_getInstanceMethod(cls, sel_registerName("sourceInfoDictionaries"));
                 if (mInfos) {
@@ -646,6 +1188,34 @@ static void try_install_hooks(void)
             }
         }
     }
+
+    if (!atomic_load(&gFmtHooked)) {
+        Class vfmt = objc_getClass("FigCaptureSourceVideoFormat");
+        Class bfmt = objc_getClass("FigCaptureSourceFormat");
+        if (vfmt && bfmt) {
+            uint32_t exp = 0u;
+            if (atomic_compare_exchange_strong(&gFmtHooked, &exp, 1u)) {
+                Method mPre = class_getInstanceMethod(vfmt, sel_registerName("AVCaptureSessionPresets"));
+                if (mPre) {
+                    gOrigSessionPresets = (NSArray *(*)(id, SEL))method_setImplementation(mPre, (IMP)hook_sessionPresets);
+                }
+                Method mStl = class_getInstanceMethod(vfmt, sel_registerName("capturesStillsFromVideoStream"));
+                if (mStl) {
+                    gOrigCapturesStills = (BOOL (*)(id, SEL))method_setImplementation(mStl, (IMP)hook_capturesStills);
+                }
+                Method mDef = class_getInstanceMethod(bfmt, sel_registerName("isDefaultActiveFormat"));
+                if (mDef) {
+                    gOrigIsDefaultActive = (BOOL (*)(id, SEL))method_setImplementation(mDef, (IMP)hook_isDefaultActive);
+                }
+                Method mXpc = class_getInstanceMethod(vfmt, sel_registerName("copyXPCEncoding"));
+                if (mXpc) {
+                    gOrigCopyXPCEncoding = (void *(*)(id, SEL))method_setImplementation(mXpc, (IMP)hook_copyXPCEncoding);
+                }
+                c7_logf("hooked FigCaptureSourceVideoFormat pre=%d stl=%d def=%d xpc=%d",
+                        mPre != NULL ? 1 : 0, mStl != NULL ? 1 : 0, mDef != NULL ? 1 : 0, mXpc != NULL ? 1 : 0);
+            }
+        }
+    }
 }
 
 static BOOL all_hooks_installed(void)
@@ -653,7 +1223,8 @@ static BOOL all_hooks_installed(void)
     return atomic_load(&gVendorHooked) &&
            atomic_load(&gBackingsHooked) &&
            atomic_load(&gVideoDevHooked) &&
-           atomic_load(&gParsedCfgHooked);
+           atomic_load(&gParsedCfgHooked) &&
+           atomic_load(&gFmtHooked);
 }
 
 static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)

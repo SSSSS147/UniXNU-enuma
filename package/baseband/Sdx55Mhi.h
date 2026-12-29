@@ -183,6 +183,7 @@ enum sdx55_mhi_ee {
 #define SDX55_QMI_SVC_WMS               0x05u
 #define SDX55_QMI_SVC_UIM               0x0Bu
 #define SDX55_QMI_SVC_RMTFS             0x0Eu
+#define SDX55_QMI_SVC_LOC               0x10u
 #define SDX55_QMI_SVC_WDA               0x1Au
 #define SDX55_QMI_SVC_DPM               0x2Fu
 
@@ -194,6 +195,7 @@ enum sdx55_mhi_ee {
 #define SDX55_SVC_BIT_DPM               (1u << 5)
 #define SDX55_SVC_BIT_WMS               (1u << 6)
 #define SDX55_SVC_BIT_RMTFS             (1u << 7)
+#define SDX55_SVC_BIT_LOC               (1u << 8)
 #define SDX55_SVC_CORE_MASK             (SDX55_SVC_BIT_WDS | SDX55_SVC_BIT_DMS | SDX55_SVC_BIT_NAS | SDX55_SVC_BIT_UIM)
 #define SDX55_SVC_SMS_READY_MASK        (SDX55_SVC_CORE_MASK | SDX55_SVC_BIT_WMS)
 

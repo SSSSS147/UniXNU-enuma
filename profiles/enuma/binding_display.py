@@ -66,6 +66,7 @@ def transform_display_sources(native_src, enuma_src):
         'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);\n'
         'extern "C" void native_legacy_blank_display(void);\n'
         'extern "C" void enuma_backlight_set_power(bool on) __attribute__((weak_import));\n'
+        'extern "C" void enuma_gnss_set_display(int on) __attribute__((weak_import));\n'
         'extern "C" void enuma_gpu_dcvs_kick(void) __attribute__((weak_import));\n'
         'extern "C" void enuma_cpufreq_kick(void) __attribute__((weak_import));\n'
         'extern "C" { volatile uint32_t enuma_frame_dt_ring[256] = {}; volatile uint32_t enuma_frame_dt_idx = 0u; '
@@ -883,6 +884,7 @@ def transform_display_sources(native_src, enuma_src):
         "                }\n"
         "            }\n"
         "            if(&enuma_backlight_set_power)enuma_backlight_set_power(ordinal!=0);\n"
+        "            if(&enuma_gnss_set_display)enuma_gnss_set_display(ordinal!=0?1:0);\n"
         "        }\n"
         "        return status;\n",
     )

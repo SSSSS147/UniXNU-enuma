@@ -14,7 +14,7 @@ _PINNED_UNIXNU = DEVICE.parent / ".bk-cache/pinned-unixnu"
 BASE = _PINNED_UNIXNU if _PINNED_UNIXNU.is_dir() else DEVICE.parent.parent / "UniXNU"
 PACKAGE = DEVICE / "package"
 FAIRPLAY = PACKAGE / "fairplay"
-STATE = BASE / "drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp"
+STATE = PACKAGE / "keystore/NativeKeyStoreEvents.cpp"
 
 
 def load(name, path):
@@ -55,7 +55,7 @@ def build(headers, output):
         argv[argv.index("-xc++") + 1] = str(source)
         argv[argv.index("-o") + 1] = str(obj)
         argv[argv.index("-MF") + 1] = str(obj.with_suffix(".d"))
-        argv.extend(("-I", str(PACKAGE)))
+        argv.extend(("-I", str(PACKAGE), "-I", str(PACKAGE / "keystore")))
         core.run(argv, cwd=directory[1], env=env)
     fairplay = FAIRPLAY / "hakios_fairplay.c"
     kdebug = load("enuma_kdebug_object", DEVICE / "profiles/enuma/kdebug-object.py")
@@ -63,6 +63,11 @@ def build(headers, output):
                                output / "hakios_fairplay.o")
     argv.extend(("-I", str(FAIRPLAY), "-I", str(PACKAGE / "compat")))
     core.run(argv, cwd=cwd, env=env)
+    pkb_src = PACKAGE / "keystore/EnumaPasscodeCore.c"
+    pkb_obj = output / "EnumaPasscodeCore.o"
+    pkb_cwd, pkb_argv = kdebug.command(output / "ramblock-work/headers", pkb_src, pkb_obj)
+    pkb_argv.extend(("-I", str(PACKAGE / "keystore"), "-I", str(PACKAGE / "compat")))
+    core.run(pkb_argv, cwd=pkb_cwd, env=env)
     state = output / "NativeKeyStoreEvents.o"
     late = output / "NativeKeyStoreEvents.late.o"
     helper = runpy.run_path(str(DEVICE / "scripts/build-enuma-r11-keystore.py"))
@@ -74,7 +79,8 @@ def build(headers, output):
         raise ValueError("keystore initializer section was not removed")
     helper["export_initializer"](late)
     core.run([core.AR, "rcsD", output / "libAppleKeyStoreState.a",
-              late, output / "EnumaKeyStoreProbe.o", output / "hakios_fairplay.o"], env=env)
+              late, output / "EnumaKeyStoreProbe.o", output / "hakios_fairplay.o",
+              output / "EnumaPasscodeCore.o"], env=env)
 
 
 def main():
