@@ -250,6 +250,7 @@ extern "C" volatile uint32_t native_ufs_async_writes = 0;
 extern "C" volatile uint32_t native_ufs_async_errors = 0;
 extern "C" volatile uint32_t native_ufs_async_peak = 0;
 extern "C" volatile uint32_t enuma_ufs_link_diag[8] = {}; /* [0]=txGear [1]=rxGear [2]=lanes [3]=hsSeries [4]=wbEn [5]=iaCfg [6]=iaResets [7]=validMask */
+extern "C" volatile uint32_t enuma_ufs_ext_diag[8] = {};  /* [0]=locMaxG [1]=peerMaxG [2]=wbType [3]=wbAlloc [4]=wbLife [5]=wbPreserve [6]=g4Rc [7]=wbRc */
 
 enum : uint32_t {
   kEnumaUfsIrq = 297u, // SM8250-AC SPI 265 + 32 (level-high)
@@ -290,6 +291,8 @@ static volatile uint32_t gUfsLinkProbed = 0u;
 static struct enuma_ufs_async_tracker gAsyncTracker;
 static volatile uint32_t gAsyncSubmittedMask = 0u;
 static volatile uint32_t gAsyncReadyMask = 0u;
+static volatile uint32_t gSyncWaitMask = 0u;
+static volatile uint32_t gUfsSpinUs = 200u;
 static volatile bool gUfsAsyncWorkerReady = false;
 static volatile bool gUfsAsyncWorkerStarted = false;
 
@@ -382,18 +385,159 @@ static bool enumaUfsQueryReadFlag (uint8_t idn, uint32_t *outVal) {
   return enuma_ufs_validate_query_flag_rsp (ocs, rsp, 512u, 1u, idn, outVal);
 }
 
+/* Non-poisoning UFS 3.1 Query helper for WriteBooster flags/attrs/descriptors on idle slot 0. */
+static bool enumaUfsQuerySlot0 (uint8_t func, uint8_t opcode, uint8_t idn, uint8_t index,
+                                uint8_t selector, uint16_t dataLen, uint8_t *outRsp, uint32_t *outVal) {
+  if (!gHost.hc || !gHost.ready || gHost.poisoned) return false;
+  if ((read32 (gHost.hc, ENUMA_UFS_REG_UTRLDBR) & 1u) != 0u) return false;
+  if ((read32 (gHost.hc, ENUMA_UFS_REG_IS) & ENUMA_UFS_FATAL_IS_MASK) != 0u) return false;
+
+  uint8_t *ucd = enumaUfsSlot0Ucd ();
+  const uint64_t ucdPhys = enumaUfsSlot0UcdPhys ();
+  volatile uint32_t *u32 = reinterpret_cast<volatile uint32_t *> (ucd);
+  for (unsigned w = 0; w < 16u; ++w) u32[w] = 0u;
+  volatile uint32_t *r32 = reinterpret_cast<volatile uint32_t *> (ucd + ENUMA_UFS_RSP_OFFSET);
+  for (unsigned w = 0; w < 32u; ++w) r32[w] = 0u;
+
+  ucd[0] = ENUMA_UFS_UPIU_QUERY_REQ;
+  ucd[3] = 1u;
+  ucd[5] = func;
+  ucd[12] = opcode;
+  ucd[13] = idn;
+  ucd[14] = index;
+  ucd[15] = selector;
+  if (dataLen > 0u) {
+    ucd[18] = static_cast<uint8_t> ((dataLen >> 8) & 0xffu);
+    ucd[19] = static_cast<uint8_t> (dataLen & 0xffu);
+  }
+
+  volatile uint32_t *utrd = reinterpret_cast<volatile uint32_t *> (enumaUfsSlot0Utrd ());
+  utrd[0] = 0x10000000U;
+  utrd[1] = 0u;
+  utrd[2] = 0x0fU;
+  utrd[3] = 0u;
+  utrd[4] = static_cast<uint32_t> (ucdPhys);
+  utrd[5] = static_cast<uint32_t> (ucdPhys >> 32);
+  utrd[6] = (512U >> 2) | ((ENUMA_UFS_RSP_OFFSET >> 2) << 16);
+  utrd[7] = 0u;
+
+  if (gUfsWcReady) {
+    __asm__ volatile ("dsb sy" ::: "memory");
+  } else {
+    cacheCivac (enumaUfsSlot0Utrd (), 64);
+    cacheCivac (ucd, ENUMA_UFS_RSP_OFFSET + 512u);
+  }
+  write32 (gHost.hc, ENUMA_UFS_REG_IS, ENUMA_UFS_IS_UTRCS);
+  write32 (gHost.hc, ENUMA_UFS_REG_UTRLDBR, 1u);
+  __asm__ volatile ("dsb sy" ::: "memory");
+
+  uint64_t deadline = 0u;
+  clock_interval_to_deadline (50000u, kMicrosecondScale, &deadline);
+  while ((read32 (gHost.hc, ENUMA_UFS_REG_UTRLDBR) & 1u) != 0u) {
+    if (mach_absolute_time () >= deadline) {
+      return false;
+    }
+    IODelay (10);
+  }
+  write32 (gHost.hc, ENUMA_UFS_REG_IS, ENUMA_UFS_IS_UTRCS);
+  if (gUfsWcReady) {
+    __asm__ volatile ("dsb sy" ::: "memory");
+  } else {
+    cacheInvalidate (enumaUfsSlot0Utrd (), 64);
+    cacheInvalidate (ucd + ENUMA_UFS_RSP_OFFSET, 512u);
+  }
+  const uint32_t ocs = utrd[2] & 0xffu;
+  const uint8_t *rsp = ucd + ENUMA_UFS_RSP_OFFSET;
+  if (ocs != 0u || rsp[0] != ENUMA_UFS_UPIU_QUERY_RSP || rsp[6] != 0u) return false;
+  if (outRsp && dataLen > 0u) {
+    const uint32_t got = (static_cast<uint32_t> (rsp[18]) << 8) | static_cast<uint32_t> (rsp[19]);
+    const uint32_t copyN = (got < dataLen) ? got : dataLen;
+    for (uint32_t i = 0u; i < copyN; ++i) outRsp[i] = rsp[32u + i];
+  }
+  if (outVal) {
+    *outVal = (static_cast<uint32_t> (rsp[20]) << 24) |
+              (static_cast<uint32_t> (rsp[21]) << 16) |
+              (static_cast<uint32_t> (rsp[22]) << 8) |
+              static_cast<uint32_t> (rsp[23]);
+  }
+  return true;
+}
+
 static void enumaUfsProbeLinkTelemetry (void) {
   if (__atomic_exchange_n (&gUfsLinkProbed, 1u, __ATOMIC_ACQ_REL)) return;
-  uint32_t mask = 0u, v = 0u;
+  const struct enuma_ufs_mmio_ops ops = {
+    enumaUfsMmioRead32,
+    enumaUfsMmioWrite32,
+    enumaUfsMmioBarrier,
+    enumaUfsMmioDelayUs,
+  };
+  uint32_t mask = 0u, v = 0u, rc = 0u;
   if (enumaUfsDmeGet (ENUMA_UFS_MIB_PA_TX_GEAR, &v)) { enuma_ufs_link_diag[0] = v; mask |= (1u << 0); }
   if (enumaUfsDmeGet (ENUMA_UFS_MIB_PA_RX_GEAR, &v)) { enuma_ufs_link_diag[1] = v; mask |= (1u << 1); }
   if (enumaUfsDmeGet (ENUMA_UFS_MIB_PA_ACTIVE_TX_LANES, &v)) { enuma_ufs_link_diag[2] = v; mask |= (1u << 2); }
   if (enumaUfsDmeGet (ENUMA_UFS_MIB_PA_HS_SERIES, &v)) { enuma_ufs_link_diag[3] = v; mask |= (1u << 3); }
   if (enumaUfsQueryReadFlag (ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, &v)) { enuma_ufs_link_diag[4] = v; mask |= (1u << 4); }
+
+  uint32_t locMaxG = 0u, peerMaxG = 0u;
+  if (enuma_ufs_dme_cmd (&ops, reinterpret_cast<void *> (gHost.hc), ENUMA_UFS_UIC_DME_GET,
+                         ENUMA_UFS_MIB_PA_MAX_RX_HS_GEAR, 0u, 0u, 100u, 2000u, 10u, &locMaxG, &rc) == ENUMA_UFS_DME_OK) {
+    enuma_ufs_ext_diag[0] = locMaxG;
+  }
+  if (enuma_ufs_dme_cmd (&ops, reinterpret_cast<void *> (gHost.hc), ENUMA_UFS_UIC_DME_PEER_GET,
+                         ENUMA_UFS_MIB_PA_MAX_RX_HS_GEAR, 0u, 0u, 100u, 2000u, 10u, &peerMaxG, &rc) == ENUMA_UFS_DME_OK) {
+    enuma_ufs_ext_diag[1] = peerMaxG;
+  }
+
+  /* UFS 3.1 WriteBooster safe probe & optional enable (enuma-ufs-wb=1 default, strict eligibility gate). */
+  struct enuma_ufs_wb_info wb = {};
+  uint8_t desc[128] = {};
+  uint32_t wbArg = 1u;
+  PE_parse_boot_argn ("enuma-ufs-wb", &wbArg, sizeof (wbArg));
+  if (enumaUfsQuerySlot0 (0x01u, 0x01u /* READ_DESC */, 0x00u /* DEVICE */, 0u, 0u, 0x59u, desc, nullptr)) {
+    (void)enuma_ufs_parse_wb_device_desc (desc, 0x59u, &wb);
+    enuma_ufs_ext_diag[2] = wb.wb_type;
+    enuma_ufs_ext_diag[5] = wb.preserve_user_space;
+    if (wb.wb_type == 0u) {
+      uint8_t udesc[64] = {};
+      if (enumaUfsQuerySlot0 (0x01u, 0x01u, 0x02u /* UNIT */, 0u, 0u, 0x2Du, udesc, nullptr)) {
+        (void)enuma_ufs_parse_wb_unit_desc (udesc, 0x2Du, &wb);
+      }
+    }
+    enuma_ufs_ext_diag[3] = (wb.wb_type == 1u) ? wb.shared_alloc_units : wb.lu_alloc_units;
+    uint32_t life = 0u;
+    if (enumaUfsQuerySlot0 (0x01u, 0x03u /* READ_ATTR */, ENUMA_UFS_ATTR_WB_LIFETIME_EST, 0u, 0u, 0u, nullptr, &life)) {
+      wb.lifetime_est = life & 0xffu;
+      enuma_ufs_ext_diag[4] = wb.lifetime_est;
+    }
+    if (wbArg && enuma_ufs_wb_eligible (&wb) && enuma_ufs_link_diag[4] == 0u) {
+      const bool e1 = enumaUfsQuerySlot0 (0x81u, 0x06u /* SET_FLAG */, ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, 0u, 0u, 0u, nullptr, nullptr);
+      const bool e2 = e1 && enumaUfsQuerySlot0 (0x81u, 0x06u, ENUMA_UFS_FLAG_WB_FLUSH_EN, 0u, 0u, 0u, nullptr, nullptr);
+      const bool e3 = e2 && enumaUfsQuerySlot0 (0x81u, 0x06u, ENUMA_UFS_FLAG_WB_FLUSH_HIBERN, 0u, 0u, 0u, nullptr, nullptr);
+      enuma_ufs_ext_diag[7] = (e1 ? 1u : 0u) | (e2 ? 2u : 0u) | (e3 ? 4u : 0u);
+      if (e3 && enumaUfsQueryReadFlag (ENUMA_UFS_FLAG_WRITE_BOOSTER_EN, &v)) {
+        enuma_ufs_link_diag[4] = v;
+      }
+    }
+  }
+
+  /* Opt-in HS-Gear4 x2 PMC (default OFF: enuma-ufs-gear4=0). */
+  uint32_t g4Arg = 0u;
+  PE_parse_boot_argn ("enuma-ufs-gear4", &g4Arg, sizeof (g4Arg));
+  int g4rc = 0;
+  if (g4Arg && read32 (gHost.hc, ENUMA_UFS_REG_UTRLDBR) == 0u && read32 (gHost.hc, 0x78u) == 0u) {
+    g4rc = enuma_ufs_pmc_to_gear4 (&ops, reinterpret_cast<void *> (gHost.hc), 2000u, 10u);
+    if (g4rc == 0) {
+      if (enumaUfsDmeGet (ENUMA_UFS_MIB_PA_TX_GEAR, &v)) enuma_ufs_link_diag[0] = v;
+      if (enumaUfsDmeGet (ENUMA_UFS_MIB_PA_RX_GEAR, &v)) enuma_ufs_link_diag[1] = v;
+    }
+  }
+  enuma_ufs_ext_diag[6] = static_cast<uint32_t> (g4rc);
   enuma_ufs_link_diag[7] = mask;
-  IOLog ("[enuma ufs] link diag mask=0x%x txG=%u rxG=%u lanes=%u hs=%u wb=%u\n",
+  IOLog ("[enuma ufs] link diag mask=0x%x txG=%u rxG=%u lanes=%u hs=%u wb=%u maxG=%u/%u wb_t/a/l=%u/%u/%u g4=%d\n",
          mask, enuma_ufs_link_diag[0], enuma_ufs_link_diag[1],
-         enuma_ufs_link_diag[2], enuma_ufs_link_diag[3], enuma_ufs_link_diag[4]);
+         enuma_ufs_link_diag[2], enuma_ufs_link_diag[3], enuma_ufs_link_diag[4],
+         enuma_ufs_ext_diag[0], enuma_ufs_ext_diag[1],
+         enuma_ufs_ext_diag[2], enuma_ufs_ext_diag[3], enuma_ufs_ext_diag[4], g4rc);
 }
 
 static uint64_t enumaUfsVtophysCb (void *, uint64_t va) {
@@ -466,7 +610,9 @@ static void enumaUfsIsr (void *) {
     const uint32_t s = static_cast<uint32_t> (__builtin_ctz (syncDone));
     syncDone &= ~(1u << s);
     __atomic_add_fetch (&gUfsSlotGen[s], 1u, __ATOMIC_RELEASE);
-    thread_wakeup (const_cast<uint32_t *> (&gUfsSlotGen[s]));
+    if (enuma_ufs_should_wake_sync (__atomic_load_n (&gSyncWaitMask, __ATOMIC_ACQUIRE), s)) {
+      thread_wakeup (const_cast<uint32_t *> (&gUfsSlotGen[s]));
+    }
   }
 }
 
@@ -507,6 +653,10 @@ static void enumaUfsInitConcurrentLocked (uint32_t entries) {
   if (&armcpu_spi_mask) (void)armcpu_spi_mask (kEnumaUfsIrq, false);
   __atomic_store_n (&gUfsIrqMode, true, __ATOMIC_RELEASE);
   __atomic_store_n (&native_ufs_irq_mode, 1u, __ATOMIC_RELEASE);
+  uint32_t spinArg = 200u;
+  PE_parse_boot_argn ("enuma-ufs-spin-us", &spinArg, sizeof (spinArg));
+  if (spinArg > 2000u) spinArg = 2000u;
+  __atomic_store_n (&gUfsSpinUs, spinArg, __ATOMIC_RELEASE);
   uint32_t asyncArg = 1u;
   PE_parse_boot_argn ("enuma-ufs-async", &asyncArg, sizeof (asyncArg));
   __atomic_store_n (&native_ufs_async_enabled, asyncArg ? 1u : 0u, __ATOMIC_RELEASE);
@@ -775,11 +925,9 @@ static IOReturn enumaUfsSlotIssue (uint32_t slot, uint8_t lun, uint32_t dir, uin
   if (prc != kIOReturnSuccess) return prc;
   const uint32_t bit = (1u << slot);
   clock_interval_to_deadline (2000000, kMicrosecondScale, outDeadline);
-  if (gSlotLock) IOLockLock (gSlotLock);
   __atomic_or_fetch (&gUfsOutstanding, bit, __ATOMIC_RELEASE);
   write32 (gHost.hc, 0x58, bit);
   __asm__ volatile ("dsb sy" ::: "memory");
-  if (gSlotLock) IOLockUnlock (gSlotLock);
   return kIOReturnSuccess;
 }
 
@@ -814,15 +962,14 @@ static IOReturn enumaUfsSlotIssueAsync (uint32_t slot, uint8_t lun, uint32_t dir
                                           opcode, isWrite, fua, lba, blocks, dataBytes,
                                           deadline, buf, reqCtx, completeFn);
   const uint32_t pk = gAsyncTracker.async_peak_inflight;
-  if (ok) {
-    __atomic_and_fetch (&gAsyncReadyMask, ~bit, __ATOMIC_ACQ_REL);
-    __atomic_or_fetch (&gAsyncSubmittedMask, bit, __ATOMIC_RELEASE);
-    __atomic_or_fetch (&gUfsOutstanding, bit, __ATOMIC_RELEASE);
-    write32 (gHost.hc, 0x58, bit);
-    __asm__ volatile ("dsb sy" ::: "memory");
-  }
   IOLockUnlock (gSlotLock);
   if (!ok) return kIOReturnBusy;
+
+  __atomic_and_fetch (&gAsyncReadyMask, ~bit, __ATOMIC_ACQ_REL);
+  __atomic_or_fetch (&gAsyncSubmittedMask, bit, __ATOMIC_RELEASE);
+  __atomic_or_fetch (&gUfsOutstanding, bit, __ATOMIC_RELEASE);
+  write32 (gHost.hc, 0x58, bit);
+  __asm__ volatile ("dsb sy" ::: "memory");
 
   if (pk > __atomic_load_n (&native_ufs_async_peak, __ATOMIC_RELAXED)) {
     __atomic_store_n (&native_ufs_async_peak, pk, __ATOMIC_RELAXED);
@@ -842,9 +989,8 @@ static void enumaUfsAsyncCompleteOne (uint32_t slot, bool timedOut, bool hostPoi
       return;
     }
   }
-  IOLockLock (gSlotLock);
+  // Slot ownership is exclusive until finish_slot; read tracker snapshot lock-free.
   const struct enuma_ufs_async_slot snap = gAsyncTracker.slots[slot];
-  IOLockUnlock (gSlotLock);
   if (snap.state != ENUMA_UFS_ASYNC_SUBMITTED) return;
 
   IOReturn status = kIOReturnSuccess;
@@ -1012,7 +1158,7 @@ static IOReturn enumaUfsSlotAwait (uint32_t slot, uint8_t lun, uint32_t dir,
   if (outQuarantine) *outQuarantine = false;
 
   uint64_t baseTicks = 0u;
-  nanoseconds_to_absolutetime (200ULL * NSEC_PER_USEC, &baseTicks);
+  nanoseconds_to_absolutetime (static_cast<uint64_t> (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED)) * NSEC_PER_USEC, &baseTicks);
   const uint64_t t0 = mach_absolute_time ();
   const bool irqMode = __atomic_load_n (&gUfsIrqMode, __ATOMIC_ACQUIRE);
 
@@ -1045,10 +1191,14 @@ static IOReturn enumaUfsSlotAwait (uint32_t slot, uint8_t lun, uint32_t dir,
       enumaUfsWakeAllSlots ();
       return kIOReturnTimeout;
     }
-    const uint64_t effSpin = enuma_ufs_adaptive_spin_ticks (baseTicks, enumaUfsBusySlots ());
+    const uint32_t syncBusy = enuma_ufs_sync_busy_count (
+        __atomic_load_n (&gUfsOutstanding, __ATOMIC_ACQUIRE),
+        __atomic_load_n (&gAsyncSubmittedMask, __ATOMIC_ACQUIRE));
+    const uint64_t effSpin = enuma_ufs_adaptive_spin_ticks (baseTicks, syncBusy);
     const enum enuma_ufs_wait_step step = enuma_ufs_wait_decide (
         ENUMA_UFS_WAIT_MODE_PACED, irqMode, true, false, now - t0, effSpin);
     if (step == ENUMA_UFS_WAIT_SLEEP) {
+      __atomic_or_fetch (&gSyncWaitMask, bit, __ATOMIC_RELEASE);
       const uint32_t seen = __atomic_load_n (&gUfsSlotGen[slot], __ATOMIC_ACQUIRE);
       assert_wait_timeout (const_cast<uint32_t *> (&gUfsSlotGen[slot]),
                            THREAD_UNINT, 1000u, NSEC_PER_USEC);
@@ -1060,8 +1210,9 @@ static IOReturn enumaUfsSlotAwait (uint32_t slot, uint8_t lun, uint32_t dir,
         __atomic_add_fetch (&native_ufs_sleep_count, 1u, __ATOMIC_RELAXED);
         thread_block (THREAD_CONTINUE_NULL);
       }
+      __atomic_and_fetch (&gSyncWaitMask, ~bit, __ATOMIC_RELEASE);
     } else if (step == ENUMA_UFS_WAIT_SPIN) {
-      __asm__ volatile ("wfe" ::: "memory");
+      __asm__ volatile ("yield" ::: "memory");
     } else {
       __asm__ volatile ("yield" ::: "memory");
     }
@@ -1230,44 +1381,142 @@ extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t c
       rels[n] = rel;
       blks[n] = chunk;
       dsts[n] = dst;
-      // First run blocks to guarantee forward progress; runs 2..N try non-blocking to prevent AB-BA deadlock.
-      slots[n] = enumaUfsSlotTake (false, n == 0u);
-      if (slots[n]) {
-        IOReturn irc = enumaUfsSlotIssue (slots[n], 0u, ENUMA_UFS_DIR_READ, 0x28u,
-                                          gStoreRegionFirst + rel, chunk, dst, false, &deadlines[n]);
-        if (irc == kIOReturnSuccess) {
-          issued[n] = true;
-        } else {
-          enumaUfsSlotGive (slots[n], false, false);
-          slots[n] = 0u;
-          needFallback[n] = true;
-        }
-      } else {
-        needFallback[n] = true;
-      }
       ++n;
       rel += chunk; dst += chunk * 4096ULL; rem -= chunk;
     }
     if (rem) {
-      // Spill beyond 31 chunks sequentially after draining current batch.
       if (!enumaUfsExecIo (rel, rem, dst, nullptr, false)) return 0;
     }
   }
 
-  uint32_t inflight = 0u;
-  bool allOk = true;
-  for (uint32_t i = 0; i < n; ++i) {
-    if (!issued[i]) continue;
-    ++inflight;
-    uint8_t scsi = 0u;
-    bool quarantine = false;
-    IOReturn rc = enumaUfsSlotAwait (slots[i], 0u, ENUMA_UFS_DIR_READ, blks[i] * 4096U,
-                                     dsts[i], deadlines[i], &scsi, &quarantine);
-    enumaUfsSlotGive (slots[i], false, quarantine);
-    if (rc != kIOReturnSuccess) {
-      if (quarantine) allOk = false;
-      else needFallback[i] = true;
+  /* Acquire whole batch under a single gSlotLock; guarantee slot 0-th forward progress. */
+  uint32_t gotSlots = 0u;
+  if (n > 0u && gSlotLock) {
+    IOLockLock (gSlotLock);
+    gotSlots = enuma_ufs_slot_try_take_batch (&gSlotPool, n, slots);
+    IOLockUnlock (gSlotLock);
+  }
+  if (n > 0u && gotSlots == 0u) {
+    slots[0] = enumaUfsSlotTake (false, true);
+    if (slots[0]) gotSlots = 1u;
+  }
+
+  uint32_t batchMask = 0u;
+  uint64_t batchDeadline = 0u;
+  clock_interval_to_deadline (2000000, kMicrosecondScale, &batchDeadline);
+  for (uint32_t i = 0u; i < n; ++i) {
+    if (!slots[i]) { needFallback[i] = true; continue; }
+    if (enumaUfsSlotPrepareUtrd (slots[i], 0u, ENUMA_UFS_DIR_READ, 0x28u,
+                                 gStoreRegionFirst + rels[i], blks[i], dsts[i], false) == kIOReturnSuccess) {
+      issued[i] = true;
+      deadlines[i] = batchDeadline;
+      batchMask |= (1u << slots[i]);
+    } else {
+      needFallback[i] = true;
     }
+  }
+  if (batchMask) {
+    __atomic_or_fetch (&gUfsOutstanding, batchMask, __ATOMIC_RELEASE);
+    write32 (gHost.hc, 0x58, batchMask);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
+
+  /* Out-of-order completion drain: invalidate completed buffers while remaining slots DMA. */
+  uint32_t remaining = 0u;
+  uint32_t inflight = 0u;
+  for (uint32_t i = 0u; i < n; ++i) {
+    if (issued[i]) { ++remaining; ++inflight; }
+  }
+  bool allOk = true;
+  bool quarantined[ENUMA_UFS_MAX_SLOTS] = {};
+  uint64_t baseTicks = 0u;
+  nanoseconds_to_absolutetime (static_cast<uint64_t> (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED)) * NSEC_PER_USEC, &baseTicks);
+  const uint64_t t0 = mach_absolute_time ();
+  const bool irqMode = __atomic_load_n (&gUfsIrqMode, __ATOMIC_ACQUIRE);
+
+  while (remaining > 0u) {
+    uint32_t progressed = 0u;
+    const uint32_t dbr = gHost.hc ? read32 (gHost.hc, 0x58) : 0xffffffffu;
+    for (uint32_t i = 0u; i < n; ++i) {
+      if (!issued[i]) continue;
+      const uint32_t s = slots[i];
+      const uint32_t bit = (1u << s);
+      if (gHost.poisoned) {
+        __atomic_and_fetch (&gUfsOutstanding, ~bit, __ATOMIC_RELEASE);
+        issued[i] = false; quarantined[i] = true; allOk = false; --remaining; ++progressed;
+        continue;
+      }
+      if ((dbr & bit) != 0u) continue;
+      __asm__ volatile ("dsb sy" ::: "memory");
+      const uint32_t ocs = *reinterpret_cast<volatile uint32_t *> (gUfsWcVirt + s * 32u + 8u) & 0xffu;
+      if (ocs == 0x0fu) continue;
+      __atomic_and_fetch (&gUfsOutstanding, ~bit, __ATOMIC_RELEASE);
+      issued[i] = false; --remaining; ++progressed;
+      const uint8_t *rsp = gUfsWcVirt + (s + 1u) * ENUMA_UFS_UCD_STRIDE + ENUMA_UFS_RSP_OFFSET;
+      struct enuma_ufs_rsp_info ri;
+      if (!enuma_ufs_validate_response (ocs, rsp, 512u, ENUMA_UFS_UPIU_CMD_RSP,
+                                        0u, static_cast<uint8_t> (s), &ri)) {
+        if (ocs == 0u && ri.upiu_type != ENUMA_UFS_UPIU_CMD_RSP) {
+          quarantined[i] = true; allOk = false;
+        } else {
+          needFallback[i] = true;
+        }
+      } else if (blks[i] && dsts[i]) {
+        cacheInvalidate (dsts[i], blks[i] * 4096U);
+      }
+    }
+    if (remaining == 0u || progressed > 0u) continue;
+    const uint64_t now = mach_absolute_time ();
+    if (now >= batchDeadline) {
+      gHost.poisoned = true; gHost.ready = false; allOk = false;
+      for (uint32_t i = 0u; i < n; ++i) {
+        if (issued[i]) {
+          __atomic_and_fetch (&gUfsOutstanding, ~(1u << slots[i]), __ATOMIC_RELEASE);
+          issued[i] = false; quarantined[i] = true; --remaining;
+        }
+      }
+      enumaUfsWakeAllSlots ();
+      break;
+    }
+    const uint32_t syncBusy = enuma_ufs_sync_busy_count (
+        __atomic_load_n (&gUfsOutstanding, __ATOMIC_ACQUIRE),
+        __atomic_load_n (&gAsyncSubmittedMask, __ATOMIC_ACQUIRE));
+    const uint64_t effSpin = enuma_ufs_adaptive_spin_ticks (baseTicks, syncBusy);
+    const enum enuma_ufs_wait_step step = enuma_ufs_wait_decide (
+        ENUMA_UFS_WAIT_MODE_PACED, irqMode, true, false, now - t0, effSpin);
+    if (step == ENUMA_UFS_WAIT_SLEEP) {
+      uint32_t wmask = 0u;
+      uint32_t firstS = 0u;
+      for (uint32_t i = 0u; i < n; ++i) {
+        if (issued[i]) { wmask |= (1u << slots[i]); if (!firstS) firstS = slots[i]; }
+      }
+      __atomic_or_fetch (&gSyncWaitMask, wmask, __ATOMIC_RELEASE);
+      const uint32_t seen = __atomic_load_n (&gUfsSlotGen[firstS], __ATOMIC_ACQUIRE);
+      assert_wait_timeout (const_cast<uint32_t *> (&gUfsSlotGen[firstS]),
+                           THREAD_UNINT, 1000u, NSEC_PER_USEC);
+      if (__atomic_load_n (&gUfsSlotGen[firstS], __ATOMIC_ACQUIRE) != seen ||
+          (read32 (gHost.hc, 0x58) & wmask) != wmask || gHost.poisoned) {
+        clear_wait (current_thread (), THREAD_AWAKENED);
+      } else {
+        __atomic_add_fetch (&native_ufs_sleep_count, 1u, __ATOMIC_RELAXED);
+        thread_block (THREAD_CONTINUE_NULL);
+      }
+      __atomic_and_fetch (&gSyncWaitMask, ~wmask, __ATOMIC_RELEASE);
+    } else {
+      __asm__ volatile ("yield" ::: "memory");
+    }
+  }
+
+  /* Release all acquired slots under a single lock acquisition. */
+  if (gSlotLock) {
+    IOLockLock (gSlotLock);
+    for (uint32_t i = 0u; i < n; ++i) {
+      if (!slots[i]) continue;
+      if (quarantined[i]) (void)enuma_ufs_slot_quarantine (&gSlotPool, slots[i], false);
+      else (void)enuma_ufs_slot_free (&gSlotPool, slots[i], false);
+    }
+    IOLockUnlock (gSlotLock);
+    enumaUfsSlotGive (0u, false, false);
   }
   if (inflight) {
     __atomic_add_fetch (&native_ufs_readv_batches, 1u, __ATOMIC_RELAXED);
@@ -1277,7 +1526,7 @@ extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t c
     if (inflight > prevPk) __atomic_store_n (&native_ufs_peak_batch, inflight, __ATOMIC_RELAXED);
   }
   if (!allOk) return 0;
-  for (uint32_t i = 0; i < n; ++i) {
+  for (uint32_t i = 0u; i < n; ++i) {
     if (needFallback[i] && !enumaUfsExecIo (rels[i], blks[i], dsts[i], nullptr, false)) return 0;
   }
   return 1;
@@ -1633,9 +1882,9 @@ static void enumaUfsBlockAsyncComplete (void *ctx, uint32_t, int status,
           if (irc == kIOReturnSuccess) {
             return kIOReturnSuccess;
           }
+          buffer->complete (kIODirectionIn);
           buffer->release ();
           this->release ();
-          buffer->complete (kIODirectionIn);
         }
         if (dmaBuf) IOFreeAligned (dmaBuf, dmaBytes);
         if (req) IOFree (req, sizeof (*req));

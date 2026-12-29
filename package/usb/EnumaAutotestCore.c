@@ -330,6 +330,172 @@ int enuma_autotest_ls_path_allowed(const char *path)
     return 0;
 }
 
+static size_t c_strlen_local(const char *s)
+{
+    size_t n = 0u;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static int has_suffix_slice(const char *s, size_t len, const char *sfx)
+{
+    size_t slen = c_strlen_local(sfx);
+    if (len <= slen) {
+        return 0;
+    }
+    for (size_t i = 0u; i < slen; i++) {
+        if (s[(len - slen) + i] != sfx[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int enuma_autotest_bundle_bin_path_allowed(const char *path)
+{
+    static const char k_prefix[] = "/private/var/containers/Bundle/Application/";
+    const size_t prefix_len = sizeof(k_prefix) - 1u;
+    if (!path_syntax_valid(path)) {
+        return 0;
+    }
+    size_t len = c_strlen_local(path);
+    if (len <= prefix_len || path[len - 1u] == '/') {
+        return 0;
+    }
+    for (size_t i = 0u; i < prefix_len; i++) {
+        if (path[i] != k_prefix[i]) {
+            return 0;
+        }
+    }
+
+    const char *comps[6];
+    size_t clens[6];
+    size_t ncomp = 0u;
+    size_t pos = prefix_len;
+    while (pos < len) {
+        if (ncomp >= 6u) {
+            return 0;
+        }
+        size_t start = pos;
+        while (pos < len && path[pos] != '/') {
+            pos++;
+        }
+        if (pos == start) {
+            return 0;
+        }
+        comps[ncomp] = path + start;
+        clens[ncomp] = pos - start;
+        ncomp++;
+        if (pos < len) {
+            pos++;
+        }
+    }
+
+    /* <UUID>/<App>.app/<Bin> */
+    if (ncomp == 3u) {
+        return has_suffix_slice(comps[1], clens[1], ".app") && clens[2] > 0u;
+    }
+    /* <UUID>/<App>.app/Frameworks/<Name>.framework/<Bin> */
+    if (ncomp == 5u) {
+        if (!has_suffix_slice(comps[1], clens[1], ".app")) {
+            return 0;
+        }
+        if (clens[2] != 10u) {
+            return 0;
+        }
+        static const char k_fw[] = "Frameworks";
+        for (size_t i = 0u; i < 10u; i++) {
+            if (comps[2][i] != k_fw[i]) {
+                return 0;
+            }
+        }
+        return has_suffix_slice(comps[3], clens[3], ".framework") && clens[4] > 0u;
+    }
+    return 0;
+}
+
+static uint32_t get_le32(const uint8_t *src)
+{
+    return (uint32_t)src[0] |
+           ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) |
+           ((uint32_t)src[3] << 24);
+}
+
+static uint32_t get_be32(const uint8_t *src)
+{
+    return ((uint32_t)src[0] << 24) |
+           ((uint32_t)src[1] << 16) |
+           ((uint32_t)src[2] << 8) |
+           (uint32_t)src[3];
+}
+
+int enuma_autotest_parse_macho_hdr(const uint8_t *buf, size_t len,
+                                   struct enuma_macho_hdr_info *out)
+{
+    if (buf == NULL || out == NULL || len < 8u) {
+        return 0;
+    }
+    {
+        uint8_t *z = (uint8_t *)out;
+        for (size_t i = 0u; i < sizeof(*out); i++) {
+            z[i] = 0u;
+        }
+    }
+    size_t copy_n = (len < 16u) ? len : 16u;
+    for (size_t i = 0u; i < copy_n; i++) {
+        out->head16[i] = buf[i];
+    }
+    out->page0_crc32 = enuma_autotest_crc32(buf, len);
+
+    uint32_t magic = get_le32(buf);
+    out->magic = magic;
+    if (magic == 0xBEBAFECAu) { /* FAT_CIGAM (big-endian FAT_MAGIC 0xCAFEBABE) */
+        out->is_fat = 1u;
+        out->ncmds = get_be32(buf + 4u);
+        return 1;
+    }
+    if (magic != 0xFEEDFACFu || len < 32u) { /* MH_MAGIC_64 */
+        return 0;
+    }
+    out->cputype = get_le32(buf + 4u);
+    out->cpusubtype = get_le32(buf + 8u);
+    out->filetype = get_le32(buf + 12u);
+    out->ncmds = get_le32(buf + 16u);
+    out->sizeofcmds = get_le32(buf + 20u);
+
+    size_t off = 32u;
+    size_t max_end = len;
+    if (out->sizeofcmds <= len - 32u) {
+        max_end = 32u + (size_t)out->sizeofcmds;
+    }
+    uint32_t limit = out->ncmds;
+    if (limit > 256u) {
+        limit = 256u;
+    }
+    for (uint32_t i = 0u; i < limit; i++) {
+        if (off > max_end || max_end - off < 8u) {
+            break;
+        }
+        uint32_t cmd = get_le32(buf + off);
+        uint32_t cmdsize = get_le32(buf + off + 4u);
+        if (cmdsize < 8u || cmdsize > max_end - off) {
+            break;
+        }
+        if (cmd == 0x2Cu && cmdsize >= 24u) { /* LC_ENCRYPTION_INFO_64 */
+            out->has_enc_info = 1u;
+            out->cryptoff = get_le32(buf + off + 8u);
+            out->cryptsize = get_le32(buf + off + 12u);
+            out->cryptid = get_le32(buf + off + 16u);
+            break;
+        }
+        off += (size_t)cmdsize;
+    }
+    return 1;
+}
+
 /* Reflected IEEE 802.3 CRC32 (poly 0xEDB88320) 4-bit nibble lookup table (64 bytes) */
 static const uint32_t k_crc32_nibble_tbl[16] = {
     0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,

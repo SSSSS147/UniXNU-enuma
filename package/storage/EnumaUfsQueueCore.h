@@ -46,7 +46,7 @@ extern "C" {
 #define ENUMA_UFS_RSP_OVERFLOW      0x40u
 
 #define ENUMA_UFS_FATAL_IS_MASK     (0x00071880u) /* UIC/DFES/UTPES/HCFES/HCS/SBF matching SM8250-AC */
-#define ENUMA_UFS_WAIT_QD_SLEEP     6u
+#define ENUMA_UFS_WAIT_QD_SLEEP     16u
 
 enum enuma_ufs_wait_mode {
     ENUMA_UFS_WAIT_MODE_PACED = 0,
@@ -272,6 +272,50 @@ static inline uint32_t enuma_ufs_irq_done_mask(uint32_t outstanding, uint32_t db
 static inline uint64_t enuma_ufs_adaptive_spin_ticks(uint64_t base_ticks, uint32_t busy_slots)
 {
     return (busy_slots >= ENUMA_UFS_WAIT_QD_SLEEP) ? 0u : base_ticks;
+}
+
+static inline uint32_t enuma_ufs_sync_busy_count(uint32_t outstanding, uint32_t async_submitted)
+{
+    uint32_t x = outstanding & ~async_submitted;
+    uint32_t c = 0u;
+    while (x) {
+        x &= (x - 1u);
+        ++c;
+    }
+    return c;
+}
+
+static inline bool enuma_ufs_should_wake_sync(uint32_t sync_wait_mask, uint32_t slot)
+{
+    if (slot >= ENUMA_UFS_MAX_SLOTS) return false;
+    return (sync_wait_mask & (1u << slot)) != 0u;
+}
+
+/* Acquire up to `want` read slots in a single lock acquisition. Returns count acquired. */
+static inline uint32_t enuma_ufs_slot_try_take_batch(struct enuma_ufs_slot_pool *p,
+                                                     uint32_t want,
+                                                     uint32_t *out_slots)
+{
+    if (!p || !out_slots || want == 0u) return 0u;
+    uint32_t got = 0u;
+    while (got < want) {
+        uint32_t s = enuma_ufs_slot_try_take(p, false);
+        if (!s) break;
+        out_slots[got++] = s;
+    }
+    return got;
+}
+
+/* Release a batch of slots in a single lock acquisition. */
+static inline void enuma_ufs_slot_free_batch(struct enuma_ufs_slot_pool *p,
+                                             const uint32_t *slots,
+                                             uint32_t count,
+                                             bool is_write)
+{
+    if (!p || !slots) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (slots[i]) (void)enuma_ufs_slot_free(p, slots[i], is_write);
+    }
 }
 
 static inline enum enuma_ufs_wait_step enuma_ufs_wait_decide(
@@ -761,6 +805,192 @@ static inline bool enuma_ufs_async_finish_slot(
 
     if (out_cb) *out_cb = cb;
     if (out_ctx) *out_ctx = ctx;
+    return true;
+}
+
+/* UniPro / UFSHCI 3.1 Gear4 & WriteBooster constants */
+#define ENUMA_UFS_UIC_DME_GET               0x01u
+#define ENUMA_UFS_UIC_DME_SET               0x02u
+#define ENUMA_UFS_UIC_DME_PEER_GET          0x03u
+
+#define ENUMA_UFS_MIB_PA_ACTIVE_TX_LANES    0x1560u
+#define ENUMA_UFS_MIB_PA_CONNECTED_TX_LANES 0x1561u
+#define ENUMA_UFS_MIB_PA_TX_TERMINATION     0x1569u
+#define ENUMA_UFS_MIB_PA_PWRMODE            0x1571u
+#define ENUMA_UFS_MIB_PA_ACTIVE_RX_LANES    0x1580u
+#define ENUMA_UFS_MIB_PA_CONNECTED_RX_LANES 0x1581u
+#define ENUMA_UFS_MIB_PA_RX_TERMINATION     0x1584u
+#define ENUMA_UFS_MIB_PA_MAX_RX_HS_GEAR     0x1587u
+#define ENUMA_UFS_MIB_PA_TX_HS_ADAPT_TYPE   0x15D4u
+#define ENUMA_UFS_PA_INITIAL_ADAPT          0x01u
+
+#define ENUMA_UFS_REG_HCS                   0x30u
+#define ENUMA_UFS_HCS_UPMCRS_SHIFT          8u
+#define ENUMA_UFS_HCS_UPMCRS_MASK           0x07u
+#define ENUMA_UFS_PWR_LOCAL                 0x01u
+#define ENUMA_UFS_IS_UPMS                   (1u << 4)
+#define ENUMA_UFS_IS_UCCS                   (1u << 10)
+
+#define ENUMA_UFS_EXT_FEAT_WB_BIT           (1u << 8)
+#define ENUMA_UFS_WB_EXCEED_LIFETIME        0x0Au
+#define ENUMA_UFS_FLAG_WB_FLUSH_EN          0x0Fu
+#define ENUMA_UFS_FLAG_WB_FLUSH_HIBERN      0x10u
+#define ENUMA_UFS_ATTR_WB_LIFETIME_EST      0x1Eu
+
+struct enuma_ufs_wb_info {
+    uint16_t spec_version;
+    uint32_t ext_features;
+    uint8_t  wb_supported;
+    uint8_t  preserve_user_space;
+    uint8_t  wb_type;        /* 0=dedicated LU, 1=shared */
+    uint32_t shared_alloc_units;
+    uint32_t lu_alloc_units;
+    uint32_t lifetime_est;
+};
+
+static inline enum enuma_ufs_dme_status enuma_ufs_dme_cmd(
+    const struct enuma_ufs_mmio_ops *ops,
+    void *ctx,
+    uint32_t opcode,
+    uint16_t attr,
+    uint16_t gen_selector,
+    uint32_t set_val,
+    uint32_t ucrdy_polls,
+    uint32_t uccs_polls,
+    uint32_t delay_us,
+    uint32_t *out_val,
+    uint32_t *out_res_code)
+{
+    if (!ops || !ops->read32 || !ops->write32) {
+        return ENUMA_UFS_DME_ERR_TIMEOUT;
+    }
+    uint32_t ready = 0u;
+    for (uint32_t i = 0u; i < ucrdy_polls; ++i) {
+        if ((ops->read32(ctx, ENUMA_UFS_REG_HCS) & (1u << 3)) != 0u) {
+            ready = 1u;
+            break;
+        }
+        if (ops->delay_us && delay_us) ops->delay_us(ctx, delay_us);
+    }
+    if (!ready) return ENUMA_UFS_DME_ERR_NOT_READY;
+
+    ops->write32(ctx, 0x20u, ENUMA_UFS_IS_UCCS);
+    ops->write32(ctx, 0x94u, ((uint32_t)attr << 16) | (uint32_t)gen_selector);
+    ops->write32(ctx, 0x98u, set_val);
+    ops->write32(ctx, 0x9cu, 0u);
+    if (ops->barrier) ops->barrier(ctx);
+    ops->write32(ctx, 0x90u, opcode);
+    if (ops->barrier) ops->barrier(ctx);
+
+    uint32_t done = 0u;
+    for (uint32_t i = 0u; i < uccs_polls; ++i) {
+        if ((ops->read32(ctx, 0x20u) & ENUMA_UFS_IS_UCCS) != 0u) {
+            done = 1u;
+            break;
+        }
+        if (ops->delay_us && delay_us) ops->delay_us(ctx, delay_us);
+    }
+    if (!done) return ENUMA_UFS_DME_ERR_TIMEOUT;
+
+    ops->write32(ctx, 0x20u, ENUMA_UFS_IS_UCCS);
+    if (ops->barrier) ops->barrier(ctx);
+
+    uint32_t rc = ops->read32(ctx, 0x98u) & 0xffu;
+    if (out_res_code) *out_res_code = rc;
+    if (rc != 0u) return ENUMA_UFS_DME_ERR_RESULT;
+
+    if (out_val && opcode != ENUMA_UFS_UIC_DME_SET) {
+        *out_val = ops->read32(ctx, 0x9cu);
+    }
+    return ENUMA_UFS_DME_OK;
+}
+
+/* Safe UniPro HS-Gear4 x2 Rate B power mode change (SM8250 hw_ver >= 4). Returns 0 on success. */
+static inline int enuma_ufs_pmc_to_gear4(
+    const struct enuma_ufs_mmio_ops *ops,
+    void *ctx,
+    uint32_t polls,
+    uint32_t delay_us)
+{
+    if (!ops || !ops->read32 || !ops->write32) return -1;
+    uint32_t loc_max = 0u, peer_max = 0u, tx_lanes = 0u, rx_lanes = 0u, rc = 0u;
+    if (enuma_ufs_dme_cmd(ops, ctx, ENUMA_UFS_UIC_DME_GET, ENUMA_UFS_MIB_PA_MAX_RX_HS_GEAR, 0u, 0u, polls, polls, delay_us, &loc_max, &rc) != ENUMA_UFS_DME_OK || loc_max < 4u) {
+        return -2;
+    }
+    if (enuma_ufs_dme_cmd(ops, ctx, ENUMA_UFS_UIC_DME_PEER_GET, ENUMA_UFS_MIB_PA_MAX_RX_HS_GEAR, 0u, 0u, polls, polls, delay_us, &peer_max, &rc) != ENUMA_UFS_DME_OK || peer_max < 4u) {
+        return -3;
+    }
+    if (enuma_ufs_dme_cmd(ops, ctx, ENUMA_UFS_UIC_DME_GET, ENUMA_UFS_MIB_PA_CONNECTED_TX_LANES, 0u, 0u, polls, polls, delay_us, &tx_lanes, &rc) != ENUMA_UFS_DME_OK || tx_lanes != 2u ||
+        enuma_ufs_dme_cmd(ops, ctx, ENUMA_UFS_UIC_DME_GET, ENUMA_UFS_MIB_PA_CONNECTED_RX_LANES, 0u, 0u, polls, polls, delay_us, &rx_lanes, &rc) != ENUMA_UFS_DME_OK || rx_lanes != 2u) {
+        return -4;
+    }
+    const struct { uint16_t attr; uint32_t val; } kSeq[] = {
+        { ENUMA_UFS_MIB_PA_TX_HS_ADAPT_TYPE, ENUMA_UFS_PA_INITIAL_ADAPT },
+        { 0x1583u /* PA_RXGEAR */,           4u },
+        { ENUMA_UFS_MIB_PA_ACTIVE_RX_LANES,  2u },
+        { ENUMA_UFS_MIB_PA_RX_TERMINATION,   1u },
+        { 0x1568u /* PA_TXGEAR */,           4u },
+        { ENUMA_UFS_MIB_PA_ACTIVE_TX_LANES,  2u },
+        { ENUMA_UFS_MIB_PA_TX_TERMINATION,   1u },
+        { 0x156Au /* PA_HSSERIES */,         2u },
+    };
+    for (uint32_t i = 0u; i < sizeof(kSeq) / sizeof(kSeq[0]); ++i) {
+        if (enuma_ufs_dme_cmd(ops, ctx, ENUMA_UFS_UIC_DME_SET, kSeq[i].attr, 0u, kSeq[i].val, polls, polls, delay_us, 0, &rc) != ENUMA_UFS_DME_OK) {
+            return -5;
+        }
+    }
+    ops->write32(ctx, 0x20u, ENUMA_UFS_IS_UPMS | ENUMA_UFS_IS_UCCS);
+    if (ops->barrier) ops->barrier(ctx);
+    if (enuma_ufs_dme_cmd(ops, ctx, ENUMA_UFS_UIC_DME_SET, ENUMA_UFS_MIB_PA_PWRMODE, 0u, 0x11u, polls, polls, delay_us, 0, &rc) != ENUMA_UFS_DME_OK) {
+        return -6;
+    }
+    uint32_t upms = 0u;
+    for (uint32_t i = 0u; i < polls; ++i) {
+        if ((ops->read32(ctx, 0x20u) & ENUMA_UFS_IS_UPMS) != 0u) {
+            upms = 1u;
+            break;
+        }
+        if (ops->delay_us && delay_us) ops->delay_us(ctx, delay_us);
+    }
+    if (!upms) return -7;
+    uint32_t upmcrs = (ops->read32(ctx, ENUMA_UFS_REG_HCS) >> ENUMA_UFS_HCS_UPMCRS_SHIFT) & ENUMA_UFS_HCS_UPMCRS_MASK;
+    ops->write32(ctx, 0x20u, ENUMA_UFS_IS_UPMS | ENUMA_UFS_IS_UCCS);
+    if (ops->barrier) ops->barrier(ctx);
+    if (upmcrs != ENUMA_UFS_PWR_LOCAL) return -8;
+    return 0;
+}
+
+static inline uint32_t enuma_ufs_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline bool enuma_ufs_parse_wb_device_desc(const uint8_t *desc, uint32_t len, struct enuma_ufs_wb_info *out)
+{
+    if (!desc || !out || len < 0x59u) return false;
+    out->spec_version = (uint16_t)(((uint16_t)desc[0x10] << 8) | (uint16_t)desc[0x11]);
+    out->ext_features = enuma_ufs_be32(desc + 0x4Fu);
+    out->wb_supported = ((out->ext_features & ENUMA_UFS_EXT_FEAT_WB_BIT) != 0u &&
+                         (out->spec_version >= 0x0310u || out->spec_version == 0x0220u)) ? 1u : 0u;
+    out->preserve_user_space = desc[0x53];
+    out->wb_type = desc[0x54];
+    out->shared_alloc_units = enuma_ufs_be32(desc + 0x55u);
+    return true;
+}
+
+static inline bool enuma_ufs_parse_wb_unit_desc(const uint8_t *desc, uint32_t len, struct enuma_ufs_wb_info *out)
+{
+    if (!desc || !out || len < 0x2Du) return false;
+    out->lu_alloc_units = enuma_ufs_be32(desc + 0x29u);
+    return true;
+}
+
+static inline bool enuma_ufs_wb_eligible(const struct enuma_ufs_wb_info *info)
+{
+    if (!info || !info->wb_supported) return false;
+    uint32_t alloc_units = (info->wb_type == 1u) ? info->shared_alloc_units : info->lu_alloc_units;
+    if (alloc_units == 0u) return false;
+    if (info->lifetime_est == 0u || info->lifetime_est >= ENUMA_UFS_WB_EXCEED_LIFETIME) return false;
     return true;
 }
 

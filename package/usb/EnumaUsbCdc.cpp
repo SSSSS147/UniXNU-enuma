@@ -59,7 +59,18 @@ extern "C" volatile uint32_t native_ufs_async_reads __attribute__((weak_import))
 extern "C" volatile uint32_t native_ufs_async_writes __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_async_errors __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_async_peak __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_rb_async_enabled __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ufs_link_diag[8] __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_ufs_ext_diag[8] __attribute__((weak_import));
+extern "C" uint64_t cs_native4k_read_ticks __attribute__((weak_import));
+extern "C" uint64_t cs_native4k_hash_ticks __attribute__((weak_import));
+extern "C" uint64_t cs_native4k_wall_ticks __attribute__((weak_import));
+extern "C" uint64_t cs_native4k_bytes __attribute__((weak_import));
+extern "C" unsigned long cs_native4k_ready_blobs __attribute__((weak_import));
+extern "C" unsigned long cs_native4k_parallel_blobs __attribute__((weak_import));
+extern "C" uint64_t native_ufs_read_ticks __attribute__((weak_import));
+extern "C" uint64_t native_ufs_verify_ticks __attribute__((weak_import));
+extern "C" uint64_t native_ufs_verified_blocks __attribute__((weak_import));
 extern "C" int enuma_ufs_bench_run(void *out) __attribute__((weak_import));
 static struct enuma_boot_timing_state g_boot_timing;
 static bool g_boot_timing_inited = false;
@@ -2192,6 +2203,132 @@ static void handle_ls_cmd(UsbCdcContext *c, const char *args)
     (void)tx_write_str(c, "LS_END\n");
 }
 
+static void handle_stat_cmd(UsbCdcContext *c, const char *args)
+{
+    char path[512];
+    const char *p = args;
+    if (!parse_word_token(&p, path, sizeof(path))) {
+        (void)tx_write_str(c, "ERR_STAT_USAGE\n");
+        return;
+    }
+    if (!enuma_autotest_ls_path_allowed(path)) {
+        (void)tx_write_str(c, "ERR_PATH_DENIED\n");
+        return;
+    }
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) {
+        (void)tx_write_str(c, "ERR_STAT_NO_CTX\n");
+        return;
+    }
+    vnode_t vp = NULLVP;
+    const errno_t err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (err != 0 || vp == NULLVP) {
+        char line[96];
+        snprintf(line, sizeof(line), "ERR_STAT_LOOKUP rc=%d\n", err);
+        (void)tx_write_str(c, line);
+        return;
+    }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_type);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_gid);
+    VATTR_WANTED(&va, va_fsid);
+    VATTR_WANTED(&va, va_fileid);
+    VATTR_WANTED(&va, va_data_size);
+    VATTR_WANTED(&va, va_nlink);
+    VATTR_WANTED(&va, va_modify_time);
+    const errno_t gerr = vnode_getattr(vp, &va, ctx);
+    (void)vnode_put(vp);
+    if (gerr != 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "ERR_STAT_GETATTR rc=%d\n", gerr);
+        (void)tx_write_str(c, line);
+        return;
+    }
+    char line[256];
+    snprintf(line, sizeof(line),
+             "STAT_OK type=%u mode=0%o uid=%u gid=%u dev=0x%x ino=%llu size=%llu nlink=%u mtime=%lld\n",
+             static_cast<unsigned>(va.va_type),
+             static_cast<unsigned>(va.va_mode & 07777u),
+             static_cast<unsigned>(va.va_uid),
+             static_cast<unsigned>(va.va_gid),
+             static_cast<unsigned>(va.va_fsid),
+             static_cast<unsigned long long>(va.va_fileid),
+             static_cast<unsigned long long>(va.va_data_size),
+             static_cast<unsigned>(va.va_nlink),
+             static_cast<long long>(va.va_modify_time.tv_sec));
+    (void)tx_write_str(c, line);
+}
+
+static void handle_macho_cmd(UsbCdcContext *c, const char *args)
+{
+    char path[512];
+    const char *p = args;
+    if (!parse_word_token(&p, path, sizeof(path))) {
+        (void)tx_write_str(c, "ERR_MACHO_USAGE\n");
+        return;
+    }
+    if (!enuma_autotest_bundle_bin_path_allowed(path)) {
+        (void)tx_write_str(c, "ERR_PATH_DENIED\n");
+        return;
+    }
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) {
+        (void)tx_write_str(c, "ERR_MACHO_NO_CTX\n");
+        return;
+    }
+    vnode_t vp = NULLVP;
+    const errno_t err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (err != 0 || vp == NULLVP) {
+        char line[96];
+        snprintf(line, sizeof(line), "ERR_MACHO_LOOKUP rc=%d\n", err);
+        (void)tx_write_str(c, line);
+        return;
+    }
+    if (vnode_vtype(vp) != VREG) {
+        const unsigned vt = static_cast<unsigned>(vnode_vtype(vp));
+        (void)vnode_put(vp);
+        char line[96];
+        snprintf(line, sizeof(line), "ERR_MACHO_NOT_REG type=%u\n", vt);
+        (void)tx_write_str(c, line);
+        return;
+    }
+    int resid = static_cast<int>(sizeof(g_vfs_buf));
+    const errno_t rerr = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(g_vfs_buf),
+                                 static_cast<int>(sizeof(g_vfs_buf)), 0, UIO_SYSSPACE,
+                                 IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
+                                 vfs_context_proc(ctx));
+    (void)vnode_put(vp);
+    if (rerr != 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "ERR_MACHO_READ rc=%d\n", rerr);
+        (void)tx_write_str(c, line);
+        return;
+    }
+    const size_t got = (resid >= 0 && static_cast<size_t>(resid) <= sizeof(g_vfs_buf))
+                           ? (sizeof(g_vfs_buf) - static_cast<size_t>(resid))
+                           : 0u;
+    struct enuma_macho_hdr_info info;
+    const int ok = enuma_autotest_parse_macho_hdr(g_vfs_buf, got, &info);
+    char hex[33];
+    static const char kHex[] = "0123456789abcdef";
+    const size_t hn = (got < 16u) ? got : 16u;
+    for (size_t i = 0u; i < hn; ++i) {
+        hex[i * 2u] = kHex[(info.head16[i] >> 4) & 0xFu];
+        hex[i * 2u + 1u] = kHex[info.head16[i] & 0xFu];
+    }
+    hex[hn * 2u] = '\0';
+    char line[320];
+    snprintf(line, sizeof(line),
+             "MACHO_OK ok=%d got=%zu magic=0x%08x fat=%u cpu=0x%x sub=0x%x ft=%u ncmds=%u enc=%u cryptoff=0x%x cryptsize=0x%x cryptid=%u crc32=0x%08x head=%s\n",
+             ok, got, info.magic, info.is_fat, info.cputype, info.cpusubtype,
+             info.filetype, info.ncmds, info.has_enc_info, info.cryptoff,
+             info.cryptsize, info.cryptid, info.page0_crc32, hex);
+    (void)tx_write_str(c, line);
+}
+
 static int tx_write_base64_lines(UsbCdcContext *c, const uint8_t *data, size_t len)
 {
     static const char kB64[] =
@@ -2417,6 +2554,15 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                      enuma_ufs_link_diag[5], enuma_ufs_link_diag[6]);
             tx_enqueue_str(c, line);
         }
+        if (&enuma_ufs_ext_diag) {
+            snprintf(line, sizeof(line),
+                     "UFS_EXT maxG=%u/%u wb_t=%u wb_a=%u wb_l=%u wb_p=%u g4_rc=%d\r\n",
+                     enuma_ufs_ext_diag[0], enuma_ufs_ext_diag[1],
+                     enuma_ufs_ext_diag[2], enuma_ufs_ext_diag[3],
+                     enuma_ufs_ext_diag[4], enuma_ufs_ext_diag[5],
+                     static_cast<int32_t>(enuma_ufs_ext_diag[6]));
+            tx_enqueue_str(c, line);
+        }
         if (&native_ufs_readv_ops) {
             snprintf(line, sizeof(line),
                      "UFS_Q slots=%u zc=%u wzc=%u bounce=%u readv=%u batches=%u pkB=%u pkBusy=%u irqMode=%u irq=%u sleep=%u\r\n",
@@ -2435,8 +2581,9 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
         }
         if (&native_ufs_async_enabled) {
             snprintf(line, sizeof(line),
-                     "UFS_ASYNC en=%u r=%u w=%u err=%u pk=%u\r\n",
+                     "UFS_ASYNC en=%u rb_async=%u r=%u w=%u err=%u pk=%u\r\n",
                      native_ufs_async_enabled,
+                     (&enuma_rb_async_enabled) ? enuma_rb_async_enabled : 2u,
                      (&native_ufs_async_reads) ? native_ufs_async_reads : 0u,
                      (&native_ufs_async_writes) ? native_ufs_async_writes : 0u,
                      (&native_ufs_async_errors) ? native_ufs_async_errors : 0u,
@@ -2473,13 +2620,45 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                  pre_t / 10u, pre_t % 10u, up_t / 10u, up_t % 10u, tot_t / 10u, tot_t % 10u);
         tx_enqueue_str(c, line);
         if (g_boot_timing_inited) {
+            const uint64_t pe_ns = g_boot_timing.marks_ns[ENUMA_BM_PE_INIT];
             for (unsigned i = 0u; i < ENUMA_BM_COUNT; ++i) {
                 if (!g_boot_timing.marks_ns[i]) continue;
                 const uint32_t mt = enuma_boot_timing_tenths(g_boot_timing.marks_ns[i]);
-                snprintf(line, sizeof(line), "BM %s=%u.%us\r\n",
-                         enuma_boot_mark_name(i), mt / 10u, mt % 10u);
+                if (pe_ns && g_boot_timing.marks_ns[i] >= pe_ns) {
+                    const uint32_t rt = enuma_boot_timing_tenths(g_boot_timing.marks_ns[i] - pe_ns);
+                    snprintf(line, sizeof(line), "BM %s=%u.%us (+%u.%us)\r\n",
+                             enuma_boot_mark_name(i), mt / 10u, mt % 10u, rt / 10u, rt % 10u);
+                } else {
+                    snprintf(line, sizeof(line), "BM %s=%u.%us\r\n",
+                             enuma_boot_mark_name(i), mt / 10u, mt % 10u);
+                }
                 tx_enqueue_str(c, line);
             }
+        }
+        if (&cs_native4k_bytes) {
+            uint64_t r_ns = 0ULL, h_ns = 0ULL, w_ns = 0ULL;
+            if (&cs_native4k_read_ticks) absolutetime_to_nanoseconds(cs_native4k_read_ticks, &r_ns);
+            if (&cs_native4k_hash_ticks) absolutetime_to_nanoseconds(cs_native4k_hash_ticks, &h_ns);
+            if (&cs_native4k_wall_ticks) absolutetime_to_nanoseconds(cs_native4k_wall_ticks, &w_ns);
+            snprintf(line, sizeof(line),
+                     "CS4K read_ms=%llu hash_ms=%llu wall_ms=%llu mb=%llu blobs=%lu par=%lu\r\n",
+                     static_cast<unsigned long long>(r_ns / 1000000ULL),
+                     static_cast<unsigned long long>(h_ns / 1000000ULL),
+                     static_cast<unsigned long long>(w_ns / 1000000ULL),
+                     static_cast<unsigned long long>(cs_native4k_bytes >> 20),
+                     (&cs_native4k_ready_blobs) ? cs_native4k_ready_blobs : 0UL,
+                     (&cs_native4k_parallel_blobs) ? cs_native4k_parallel_blobs : 0UL);
+            tx_enqueue_str(c, line);
+        }
+        if (&native_ufs_verified_blocks) {
+            const uint64_t vr_r_ms = (&native_ufs_read_ticks) ? (native_ufs_read_ticks / 19200ULL) : 0ULL;
+            const uint64_t vr_v_ms = (&native_ufs_verify_ticks) ? (native_ufs_verify_ticks / 19200ULL) : 0ULL;
+            snprintf(line, sizeof(line),
+                     "UFS_VR read_ms=%llu verify_ms=%llu blks=%llu\r\n",
+                     static_cast<unsigned long long>(vr_r_ms),
+                     static_cast<unsigned long long>(vr_v_ms),
+                     static_cast<unsigned long long>(native_ufs_verified_blocks));
+            tx_enqueue_str(c, line);
         }
         tx_enqueue_str(c, "=== END BOOT_TIMING ===\r\n");
     } else if (strcmp(cmd, "dpu") == 0) {
@@ -3384,6 +3563,10 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
         handle_snap_cmd(c, cmd + 5);
     } else if (strncmp(cmd, "ls ", 3u) == 0) {
         handle_ls_cmd(c, cmd + 3);
+    } else if (strncmp(cmd, "stat ", 5u) == 0) {
+        handle_stat_cmd(c, cmd + 5);
+    } else if (strncmp(cmd, "macho ", 6u) == 0) {
+        handle_macho_cmd(c, cmd + 6);
     } else if (strncmp(cmd, "cat ", 4u) == 0) {
         handle_cat_cmd(c, cmd + 4);
     } else if (strcmp(cmd, "klog") == 0) {

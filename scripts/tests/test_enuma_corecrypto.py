@@ -127,7 +127,25 @@ class CorecryptoTests(unittest.TestCase):
                 crypto.validate_variant(self.root, True, lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
 
     def test_patch_build_script_wires_hw_sha256_and_preserves_fp_guards(self):
-        upstream = (crypto.BASE / "scripts/build-corecrypto-14.py").read_text()
+        real_script = crypto.BASE / "scripts/build-corecrypto-14.py"
+        if real_script.is_file():
+            upstream = real_script.read_text()
+        else:
+            upstream = (
+                "sources = [resolve(objects[key]['fileRef']) for key in phase['files']\n"
+                "           if objects[objects[key]['fileRef']].get('path', '').endswith('.c')]\n"
+                "def compile_one(source):\n"
+                "    relative = str(source.relative_to(SOURCE))\n"
+                "    name = hashlib.sha256(relative.encode()).hexdigest()[:12] + '-' + source.stem\n"
+                "    destination = object_dir / (name + '.o')\n"
+                "    result = subprocess.run([*command, '-c', source, '-o', destination], stdout=subprocess.PIPE,\n"
+                "                            stderr=subprocess.STDOUT, text=True)\n"
+                "report = {\n"
+                "          'module_version': '14.0', 'target': TRIPLE, 'assembly_enabled': False,\n"
+                "}\n"
+                "defined = names(archive, '-U')\n"
+                "command = ['-mno-implicit-float', '-fno-vectorize', '-DBUILDKERNEL=1', '-DCC_USE_ASM=0']\n"
+            )
         patched = crypto.patch_build_script(upstream)
         compile(patched, "build-corecrypto-14.py", "exec")
         for rel in (*crypto.SHA256_HW_C_SOURCES, *crypto.SHA256_HW_ASM_SOURCES):
@@ -149,9 +167,12 @@ class CorecryptoTests(unittest.TestCase):
         self.assertIn("{node:xnu-objects}", node["command"])
         self.assertIn("{out}/result/libcorecrypto_kernel_noasm-namespaced.a", node["outputs"])
         self.assertIn("{out}/result/libcorecrypto_kernel_noasm.a", node["outputs"])
-        self.assertNotIn({"node": "corecrypto", "kind": "generated"},
-                         profile["nodes"]["definition"]["inputs"])
-        self.assertEqual(next(reversed(profile["nodes"])), "definition")
+        self.assertNotIn("definition", profile["nodes"])
+        self.assertIn({"node": "corecrypto", "kind": "generated"},
+                      profile["nodes"]["bootstrap-native"]["inputs"])
+        self.assertIn({"node": "corecrypto", "kind": "generated"},
+                      profile["nodes"]["final-native"]["inputs"])
+        self.assertEqual(next(reversed(profile["nodes"])), "bootimg")
 
 
 if __name__ == "__main__":

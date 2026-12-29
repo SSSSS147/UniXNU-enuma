@@ -164,9 +164,13 @@ static void test_slot_quarantine(void)
 static void test_wait_decide(void)
 {
     assert(enuma_ufs_adaptive_spin_ticks(200u, 1u) == 200u);
-    assert(enuma_ufs_adaptive_spin_ticks(200u, 5u) == 200u);
-    assert(enuma_ufs_adaptive_spin_ticks(200u, 6u) == 0u);
+    assert(enuma_ufs_adaptive_spin_ticks(200u, 15u) == 200u);
+    assert(enuma_ufs_adaptive_spin_ticks(200u, 16u) == 0u);
     assert(enuma_ufs_adaptive_spin_ticks(200u, 31u) == 0u);
+    /* Async submitted slots must not eat sync r4k1 spin budget */
+    assert(enuma_ufs_sync_busy_count(0x00000FFFu, 0x00000FFEu) == 1u);
+    assert(enuma_ufs_should_wake_sync(0x00000010u, 4u) == true);
+    assert(enuma_ufs_should_wake_sync(0x00000010u, 3u) == false);
 
     /* !irq_mode or !can_block always yields PAUSE */
     assert(enuma_ufs_wait_decide(ENUMA_UFS_WAIT_MODE_PACED, false, true, false, 0u, 200u) == ENUMA_UFS_WAIT_PAUSE);
@@ -606,6 +610,45 @@ static void test_async_ooo_completion_and_invariants(void)
     printf("PASS test_async_ooo_completion_and_invariants\n");
 }
 
+static void test_slot_pool_batch_take_free(void)
+{
+    struct enuma_ufs_slot_pool pool;
+    enuma_ufs_slot_pool_init(&pool, 32u);
+    uint32_t batch[8] = {0};
+    assert(enuma_ufs_slot_try_take_batch(&pool, 8u, batch) == 8u);
+    assert(pool.busy_count == 8u);
+    enuma_ufs_slot_free_batch(&pool, batch, 8u, false);
+    assert(pool.busy_count == 0u);
+    printf("PASS test_slot_pool_batch_take_free\n");
+}
+
+static void test_wb_descriptor_eligibility(void)
+{
+    uint8_t dev[0x59];
+    uint8_t unit[0x2D];
+    memset(dev, 0, sizeof(dev));
+    memset(unit, 0, sizeof(unit));
+    dev[0x10] = 0x03u; dev[0x11] = 0x10u; /* UFS 3.1 */
+    dev[0x4F] = 0x00u; dev[0x50] = 0x00u; dev[0x51] = 0x01u; dev[0x52] = 0x00u; /* BIT(8) */
+    dev[0x53] = 0x01u; /* preserve user space */
+    dev[0x54] = 0x00u; /* dedicated LU */
+    unit[0x29] = 0x00u; unit[0x2A] = 0x00u; unit[0x2B] = 0x04u; unit[0x2C] = 0x00u; /* 1024 alloc units */
+
+    struct enuma_ufs_wb_info info;
+    memset(&info, 0, sizeof(info));
+    assert(enuma_ufs_parse_wb_device_desc(dev, sizeof(dev), &info));
+    assert(enuma_ufs_parse_wb_unit_desc(unit, sizeof(unit), &info));
+    info.lifetime_est = 0x02u; /* 10-20% */
+    assert(enuma_ufs_wb_eligible(&info) == true);
+    info.lifetime_est = 0x0Au; /* >=90% fuse */
+    assert(enuma_ufs_wb_eligible(&info) == false);
+    info.lifetime_est = 0x01u;
+    dev[0x51] = 0x00u; /* WB unsupported */
+    assert(enuma_ufs_parse_wb_device_desc(dev, sizeof(dev), &info));
+    assert(enuma_ufs_wb_eligible(&info) == false);
+    printf("PASS test_wb_descriptor_eligibility\n");
+}
+
 int main(void)
 {
     test_prdt_packing();
@@ -618,6 +661,8 @@ int main(void)
     test_utriacr_and_irq_bypass();
     test_dme_get_and_query_flag();
     test_async_ooo_completion_and_invariants();
+    test_slot_pool_batch_take_free();
+    test_wb_descriptor_eligibility();
     printf("ALL UFS QUEUE TESTS PASS\n");
     return 0;
 }

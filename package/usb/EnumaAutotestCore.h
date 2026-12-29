@@ -94,6 +94,34 @@ int enuma_autotest_path_allowed(const char *path);
  * Returns 1 if allowed, 0 if rejected. */
 int enuma_autotest_ls_path_allowed(const char *path);
 
+/* Strict read-only whitelist for app/framework binary headers inside Bundle/Application.
+ * Allows only:
+ *   /private/var/containers/Bundle/Application/<UUID>/<App>.app/<Bin>
+ *   /private/var/containers/Bundle/Application/<UUID>/<App>.app/Frameworks/<Name>.framework/<Bin>
+ */
+int enuma_autotest_bundle_bin_path_allowed(const char *path);
+
+struct enuma_macho_hdr_info {
+    uint32_t magic;
+    uint32_t is_fat;
+    uint32_t cputype;
+    uint32_t cpusubtype;
+    uint32_t filetype;
+    uint32_t ncmds;
+    uint32_t sizeofcmds;
+    uint32_t has_enc_info;
+    uint32_t cryptoff;
+    uint32_t cryptsize;
+    uint32_t cryptid;
+    uint32_t page0_crc32;
+    uint8_t  head16[16];
+};
+
+/* Safely parse up to first 4096 bytes of a Mach-O 64 or FAT header (bounds-checked, no alloc).
+ * Returns 1 if recognized (Thin64 or FAT), 0 if invalid/too short. */
+int enuma_autotest_parse_macho_hdr(const uint8_t *buf, size_t len,
+                                   struct enuma_macho_hdr_info *out);
+
 /* Incremental IEEE 802.3 CRC32 (zlib convention: pass 0 for initial crc). */
 uint32_t enuma_autotest_crc32_update(uint32_t crc, const uint8_t *data, size_t len);
 

@@ -3506,7 +3506,7 @@ void sensorBootThread(void *, wait_result_t) {
         IOSleep(25000u);
     }
     if (&enuma_wait_lockscreen_flips) {
-        enuma_wait_lockscreen_flips(1u, 5000u);
+        enuma_wait_lockscreen_flips(4u, 45000u);
     }
     ensureLocks();
     if (!g.opLock) return;

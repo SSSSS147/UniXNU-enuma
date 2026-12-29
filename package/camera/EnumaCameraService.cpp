@@ -39,19 +39,24 @@ OSDefineMetaClassAndStructors(EnumaCamera, IOService)
 
 class EnumaCameraUserClient : public IOUserClient {
     OSDeclareDefaultStructors(EnumaCameraUserClient)
+    bool m_startedStream = false;
 public:
     bool start(IOService *provider) override
     {
         if (!OSDynamicCast(EnumaCamera, provider) || !IOUserClient::start(provider)) {
             return false;
         }
+        m_startedStream = false;
         bump_ops(0u);
         return true;
     }
 
     IOReturn clientClose(void) override
     {
-        (void)enuma_camera_request(EnumaCameraStop, 0u, 0u);
+        if (m_startedStream) {
+            m_startedStream = false;
+            (void)enuma_camera_request(EnumaCameraStop, 0u, 0u);
+        }
         bump_ops(24u);
         terminate();
         return kIOReturnSuccess;
@@ -92,6 +97,11 @@ public:
             bump_ops(8u);
         }
         const int rc = enuma_camera_request(selector, a, b);
+        if (selector == EnumaCameraStart && rc == 0) {
+            m_startedStream = true;
+        } else if (selector == EnumaCameraStop) {
+            m_startedStream = false;
+        }
         if (rc == 0) return kIOReturnSuccess;
         if (rc == 1) return kIOReturnBusy;
         return kIOReturnNotReady;

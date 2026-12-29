@@ -18,10 +18,10 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 ## Subsystem Support Status
 | Subsystem | Status | Notes |
 | --- | --- | --- |
-| Boot / UEFI / SMP | `device-verified` | `uefi-enuma` + `DarwinBoot`, 8-core SMP, PSCI idle/sleep/wake, `Ramoops` `ULOG` snapshot |
+| Boot / UEFI / SMP | `device-verified` | `uefi-enuma` + `DarwinBoot`, 8-core SMP, 8-core parallel `cs_native4k_pass` (`~49.6s` wall, `+35.2–35.6s` XNU), PSCI idle/sleep/wake, `Ramoops` `ULOG` snapshot |
 | Display (DPU 6.0) | `device-verified` | `1600×2560` @ 120 Hz zero-copy DPU direct scan + UBWC 4.0, adaptive refresh, KTZ8866 backlight |
 | GPU (Adreno 650) | `device-verified` | `NativeMetal` (`feat/enuma-a650 @ edba70a`), UBWC 4.0 rotated twin (`~119 fps` home/CC), `pso-v2` disk cache, LLCC + IFPC, 7,642 precompiled `.metallib` entries |
-| Storage (UFS 3.1) | `device-verified` | Persistent `userdata` root, HS-Gear3 ×2 (`mask=0x1f`), 31-slot non-blocking async read/write queue (`err=0`, `sense=0x0`, `irq/op<=0.95`) |
+| Storage (UFS 3.1) | `device-verified` | Persistent `userdata` root, HS-Gear3 ×2 (`maxG=3/3`) + WriteBooster (`wb=1`), 31-slot non-blocking async queue (`r4k1=13,377 IOPS`, `seq8=679.0 MB/s`, `r4k16=69.6k–69.9k IOPS`, `err=0`, `sense=0x0`, `irq/op<=0.97`) |
 | Input (Touch / Buttons) | `device-verified` | Novatek NT36523 (`INTID 585` PDC IRQ), volume/power keys (SPMI v5 PIC `INTID 513`) |
 | Sensors / Orientation | `device-verified` | SLPI/SSC (`INTID 261`), accel/gyro/auto-rotate (`'ashd'`), AMS TCS3701 proximity/ALS |
 | Wi-Fi & Bluetooth | `device-verified` | QCA6390 Wi-Fi (40 MiB O(1) slab, ~350–410 Mbps TCP), QCA6390 BT + AirPods audio |
@@ -72,4 +72,5 @@ fastboot -s <serial> boot out/current/bootimg-0.bin
 - [`docs/persistent-boot-slot-plan.md`](docs/persistent-boot-slot-plan.md) — UFS partition & GPT layout
 - [`docs/enuma-fastboot-entry-and-pmgr-write.md`](docs/enuma-fastboot-entry-and-pmgr-write.md) — fastboot reset behavior
 - [`docs/data-seed-macos-vm-procedure.md`](docs/data-seed-macos-vm-procedure.md) — Data seed reproduction guide
-- [`docs/goal-bili-4k-camera-20261228-observation.md`](docs/goal-bili-4k-camera-20261228-observation.md) — latest device verification log
+- [`docs/goal-bili-4k-camera-20261228-observation.md`](docs/goal-bili-4k-camera-20261228-observation.md) — prior device verification log
+- [`docs/goal-ci-wechat-boot-ufs-cam-20261229-observation.md`](docs/goal-ci-wechat-boot-ufs-cam-20261229-observation.md) — 2026-12-29 CI, WeChat, boot time, UFS 3.1, and camera bridge observation log

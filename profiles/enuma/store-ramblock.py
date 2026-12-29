@@ -65,7 +65,8 @@ def patch_ramblock_async(ram_txt, replace_once):
         "int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);\n",
         "int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);\n"
         "typedef void (*native_ufs_async_cb_t)(void *ctx, int ok, uint32_t bytes);\n"
-        "int native_ufs_store_async_rw(uint64_t, uint32_t, void *, int, int, native_ufs_async_cb_t, void *);\n",
+        "int native_ufs_store_async_rw(uint64_t, uint32_t, void *, int, int, native_ufs_async_cb_t, void *);\n"
+        "extern \"C\" volatile uint32_t enuma_rb_async_enabled = 1u;\n",
     )
     ram_txt = replace_once(
         ram_txt,
@@ -134,6 +135,23 @@ def patch_ramblock_async(ram_txt, replace_once):
         "      if (asyncWritesInflight == 0u && flushDraining) IOLockWakeup(rangeLock, &asyncWritesInflight, false);\n"
         "    }\n"
         "    IOLockWakeup(rangeLock, ranges, false);\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "  }\n"
+        "  void waitOverlappingWriteRanges(uint64_t first, uint64_t last) {\n"
+        "    if (__atomic_load_n(&asyncWritesInflight, __ATOMIC_ACQUIRE) == 0u) return;\n"
+        "    IOLockLock(rangeLock);\n"
+        "    for (;;) {\n"
+        "      bool conflict = false;\n"
+        "      if (asyncWritesInflight > 0u) {\n"
+        "        for (unsigned k = 0; k < kRanges; ++k) {\n"
+        "          if (ranges[k].used && ranges[k].first <= last && first <= ranges[k].last) {\n"
+        "            conflict = true; break;\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "      if (!conflict) break;\n"
+        "      IOLockSleep(rangeLock, ranges, THREAD_UNINT);\n"
+        "    }\n"
         "    IOLockUnlock(rangeLock);\n"
         "  }\n"
         "  static void ramAsyncComplete(void *ctx, int ok, uint32_t xferBytes) {\n"
@@ -214,6 +232,14 @@ def patch_ramblock_async(ram_txt, replace_once):
         "  }\n"
         "  bool tryDirectAsync(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes,\n"
         "                      uint64_t entered, uint64_t waited, IOStorageCompletion *completion) {\n"
+        "    static volatile int s_rb_async_parsed = 0;\n"
+        "    if (__builtin_expect(!__atomic_load_n(&s_rb_async_parsed, __ATOMIC_ACQUIRE), 0)) {\n"
+        "      uint32_t rbAsync = 1u;\n"
+        "      PE_parse_boot_argn(\"enuma-rb-async\", &rbAsync, sizeof(rbAsync));\n"
+        "      __atomic_store_n(&enuma_rb_async_enabled, rbAsync ? 1u : 0u, __ATOMIC_RELEASE);\n"
+        "      __atomic_store_n(&s_rb_async_parsed, 1, __ATOMIC_RELEASE);\n"
+        "    }\n"
+        "    if (!__atomic_load_n(&enuma_rb_async_enabled, __ATOMIC_ACQUIRE)) return false;\n"
         "    if (!overlay.active) return false;\n"
         "    const bool isWrite = (buffer->getDirection() == kIODirectionOut);\n"
         "    if (isWrite && (overlay.readOnly || __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE))) return false;\n"
@@ -280,7 +306,7 @@ def patch_ramblock_async(ram_txt, replace_once):
         "        persist::pageBlock(overlay.pages, first), nPages, stageBuf,\n"
         "        isWrite ? 1 : 0, (isWrite && !writeBack) ? 1 : 0, ramAsyncComplete, req);\n"
         "    if (submitted) return true;\n"
-        "    if (!isWrite) { buffer->release(); buffer->complete(kIODirectionIn); }\n"
+        "    if (!isWrite) { buffer->complete(kIODirectionIn); buffer->release(); }\n"
         "    this->release();\n"
         "    IOFree(req, sizeof(*req));\n"
         "    giveAsyncRange(first, last, isWrite);\n"
@@ -300,6 +326,10 @@ def patch_ramblock_async(ram_txt, replace_once):
         "    IOLockUnlock(gate);\n"
         "    if (tryDirectAsync(buffer, block * 512, bytes, entered, gated - entered, completion)) {\n"
         "      return kIOReturnSuccess;\n"
+        "    }\n"
+        "    if (buffer->getDirection() == kIODirectionIn && bytes > 0u) {\n"
+        "      const uint64_t off0 = block * 512;\n"
+        "      waitOverlappingWriteRanges(off0 / 4096u, (off0 + bytes - 1u) / 4096u);\n"
         "    }\n"
         "    uint64_t done = 0, waited = gated - entered;\n",
     )

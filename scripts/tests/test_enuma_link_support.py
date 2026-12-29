@@ -30,7 +30,8 @@ class LinkSupportTests(unittest.TestCase):
             link_support.build(output, groups)
             manifest = json.loads((output / "components.json").read_text())
             expected = [name for names in link_support.GROUPS.values() for name in names]
-            self.assertEqual(len(expected), 28)
+            self.assertEqual(len(expected), 62)
+            self.assertEqual(len(manifest["files"]), len(expected))
             self.assertEqual(len(set(expected)), len(expected))
             self.assertFalse(manifest["link_closure_complete"])
             self.assertEqual([item["name"] for item in manifest["files"]], expected)

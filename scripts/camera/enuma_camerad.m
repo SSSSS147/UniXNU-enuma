@@ -261,7 +261,7 @@ static void *cam_capture_thread(void *arg);
 
         if (!_fd) CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &_fd);
         CMSampleTimingInfo timing = {
-            CMTimeMake(1, 15),
+            CMTimeMake(1, 30),
             CMClockMakeHostTimeFromSystemUnits(when),
             kCMTimeInvalid
         };
@@ -346,7 +346,7 @@ static CMIOExtensionStreamFormat *make_format(EnumaOutFmt f)
                                    (int32_t)f.width, (int32_t)f.height, NULL, &fd);
     CMIOExtensionStreamFormat *fmt = [[CMIOExtensionStreamFormat alloc] initWithFormatDescription:fd
                                                                                  maxFrameDuration:CMTimeMake(1, 5)
-                                                                                 minFrameDuration:CMTimeMake(1, 15)
+                                                                                 minFrameDuration:CMTimeMake(1, 30)
                                                                               validFrameDurations:nil];
     CFRelease(fd);
     return fmt;

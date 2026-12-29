@@ -569,6 +569,11 @@ static void cpufreq_worker(void *, wait_result_t)
         if (ring_idx == 0u) ring_warm = true;
 
         uint32_t want0 = 0u, want1 = 0u, want2 = 0u;
+        if (!ui_ready && boot_boost) {
+            uint64_t cb_now = 0ULL;
+            clock_get_uptime(&cb_now);
+            __atomic_store_n(&enuma_sched_compute_burst_ns, cb_now + 200000000ULL, __ATOMIC_RELAXED);
+        }
         if (ring_warm) {
             uint32_t u0 = 0u, u1 = 0u, u2 = cpu_util_pm[7];
             for (uint32_t c = 0u; c < 4u; ++c) if (cpu_util_pm[c] > u0) u0 = cpu_util_pm[c];

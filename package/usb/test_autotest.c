@@ -308,6 +308,55 @@ static void test_vfs_path_whitelist(void)
     assert(enuma_autotest_ls_path_allowed("/private/var/mobile/Containers/Data/Application") == 1);
     assert(enuma_autotest_ls_path_allowed("/private/var/mobile/Containers/Data/Application/UUID-1234") == 1);
 
+    /* bundle_bin whitelist: strictly app/framework binaries only */
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/297853E9-A1E5-4B5C-B5FB-90133FD1F25E/WeChat.app/WeChat") == 1);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/297853E9-A1E5-4B5C-B5FB-90133FD1F25E/WeChat.app/Frameworks/xfile.framework/xfile") == 1);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/UUID/WeChat.app/PlugIns/Ext.appex/Ext") == 0);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/UUID/WeChat.app/Frameworks/xfile.framework/sub/bin") == 0);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/UUID/WeChat.app/../Other.app/Bin") == 0);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/UUID/WeChat.app//WeChat") == 0);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/containers/Bundle/Application/UUID/NotAnApp/Bin") == 0);
+    assert(enuma_autotest_bundle_bin_path_allowed("/private/var/Keychains/keychain-2.db") == 0);
+
+    /* Mach-O 64 header parser: normal cryptid=1, FAT, truncated/malicious cmdsize=0 */
+    {
+        uint8_t buf[64];
+        memset(buf, 0, sizeof(buf));
+        /* MH_MAGIC_64 */
+        buf[0] = 0xCF; buf[1] = 0xFA; buf[2] = 0xED; buf[3] = 0xFE;
+        /* cputype = ARM64 (0x0100000C) */
+        buf[4] = 0x0C; buf[5] = 0x00; buf[6] = 0x00; buf[7] = 0x01;
+        /* filetype = MH_DYLIB (6) */
+        buf[12] = 6;
+        /* ncmds = 1, sizeofcmds = 24 */
+        buf[16] = 1; buf[20] = 24;
+        /* LC_ENCRYPTION_INFO_64 (0x2C), cmdsize = 24, cryptoff = 0x4000, cryptsize = 0x8000, cryptid = 1 */
+        buf[32] = 0x2C; buf[36] = 24;
+        buf[41] = 0x40; buf[45] = 0x80; buf[48] = 1;
+        struct enuma_macho_hdr_info info;
+        assert(enuma_autotest_parse_macho_hdr(buf, sizeof(buf), &info) == 1);
+        assert(info.is_fat == 0u && info.cputype == 0x0100000Cu && info.filetype == 6u);
+        assert(info.has_enc_info == 1u && info.cryptoff == 0x4000u && info.cryptsize == 0x8000u && info.cryptid == 1u);
+        assert(info.page0_crc32 != 0u);
+
+        /* cmdsize = 0 should terminate safely without infinite loop */
+        buf[36] = 0;
+        assert(enuma_autotest_parse_macho_hdr(buf, sizeof(buf), &info) == 1);
+        assert(info.has_enc_info == 0u);
+
+        /* FAT_CIGAM */
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 0xCA; buf[1] = 0xFE; buf[2] = 0xBA; buf[3] = 0xBE;
+        buf[7] = 2;
+        assert(enuma_autotest_parse_macho_hdr(buf, sizeof(buf), &info) == 1);
+        assert(info.is_fat == 1u && info.ncmds == 2u);
+
+        /* Short / garbage */
+        assert(enuma_autotest_parse_macho_hdr(buf, 4u, &info) == 0);
+        memset(buf, 0, sizeof(buf));
+        assert(enuma_autotest_parse_macho_hdr(buf, sizeof(buf), &info) == 0);
+    }
+
     /* ls whitelist still rejects prefix confusion, traversal, and unrelated paths */
     assert(enuma_autotest_ls_path_allowed("/private/var/staged_system_apps2") == 0);
     assert(enuma_autotest_ls_path_allowed("/private/var/containers/Bundle/Application2") == 0);
