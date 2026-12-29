@@ -28,6 +28,14 @@ def load_core():
 def patch_persist_overlay(text, replace_once):
     text = replace_once(
         text,
+        "    if (!ops.write (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;\n",
+        "    uint8_t marker[kBlock] = {};\n"
+        "    memcpy (marker, \"SHNGRST!\", 8);\n"
+        "    if (!ops.write (0, 1, marker) || !ops.sync ()) return Open::Failed;\n"
+        "    if (!ops.write (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;\n",
+    )
+    text = replace_once(
+        text,
         "    if (header == 0) {\n"
         "      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;\n"
         "      // Bits past the last page must be clear, or the loader would read blocks outside the window.\n"
@@ -64,7 +72,7 @@ def patch_ramblock_async(ram_txt, replace_once):
         ram_txt,
         "int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);\n",
         "int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);\n"
-        "typedef void (*native_ufs_async_cb_t)(void *ctx, int ok, uint32_t bytes);\n"
+        "typedef void (*native_ufs_async_cb_t)(void *ctx, int ok, uint32_t bytes, int quarantined);\n"
         "int native_ufs_store_async_rw(uint64_t, uint32_t, void *, int, int, native_ufs_async_cb_t, void *);\n"
         "extern \"C\" volatile uint32_t enuma_rb_async_enabled = 1u;\n",
     )
@@ -72,10 +80,60 @@ def patch_ramblock_async(ram_txt, replace_once):
         ram_txt,
         "  struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};\n"
         "  uint32_t inflight = 0;   // direct requests running without the gate (gate held to change it)\n",
-        "  struct PageRange { uint64_t first, last; bool used; } ranges[kRanges] = {};\n"
+        "  struct PageRange { uint64_t first, last; bool used; bool isWrite; } ranges[kRanges] = {};\n"
         "  uint32_t asyncWritesInflight = 0;\n"
         "  bool flushDraining = false;\n"
         "  uint32_t inflight = 0;   // direct requests running without the gate (gate held to change it)\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "  void takeRange(uint64_t first, uint64_t last) {\n"
+        "    IOLockLock(rangeLock);\n"
+        "    for (;;) {\n"
+        "      int slot = -1;\n"
+        "      bool busy = false;\n"
+        "      for (unsigned k = 0; k < kRanges; ++k) {\n"
+        "        if (!ranges[k].used) { if (slot < 0) slot = static_cast<int>(k); continue; }\n"
+        "        if (ranges[k].first <= last && first <= ranges[k].last) busy = true;\n"
+        "      }\n"
+        "      if (!busy && slot >= 0) { ranges[slot] = {first, last, true}; break; }\n"
+        "      IOLockSleep(rangeLock, ranges, THREAD_UNINT);\n"
+        "    }\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "  }\n"
+        "  void giveRange(uint64_t first, uint64_t last) {\n"
+        "    IOLockLock(rangeLock);\n"
+        "    for (unsigned k = 0; k < kRanges; ++k)\n"
+        "      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last) { ranges[k].used = false; break; }\n"
+        "    IOLockWakeup(rangeLock, ranges, false);\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "  }\n",
+        "  static bool rangeConflicts(const PageRange &r, uint64_t first, uint64_t last, bool isWrite) {\n"
+        "    return r.used && r.first <= last && first <= r.last && (isWrite || r.isWrite);\n"
+        "  }\n"
+        "  void takeRangeMode(uint64_t first, uint64_t last, bool isWrite) {\n"
+        "    IOLockLock(rangeLock);\n"
+        "    for (;;) {\n"
+        "      int slot = -1;\n"
+        "      bool busy = (isWrite && flushDraining);\n"
+        "      for (unsigned k = 0; k < kRanges; ++k) {\n"
+        "        if (!ranges[k].used) { if (slot < 0) slot = static_cast<int>(k); continue; }\n"
+        "        if (rangeConflicts(ranges[k], first, last, isWrite)) busy = true;\n"
+        "      }\n"
+        "      if (!busy && slot >= 0) { ranges[slot] = {first, last, true, isWrite}; break; }\n"
+        "      IOLockSleep(rangeLock, ranges, THREAD_UNINT);\n"
+        "    }\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "  }\n"
+        "  void giveRangeMode(uint64_t first, uint64_t last, bool isWrite) {\n"
+        "    IOLockLock(rangeLock);\n"
+        "    for (unsigned k = 0; k < kRanges; ++k)\n"
+        "      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last && ranges[k].isWrite == isWrite) {\n"
+        "        ranges[k].used = false; break;\n"
+        "      }\n"
+        "    IOLockWakeup(rangeLock, ranges, false);\n"
+        "    IOLockUnlock(rangeLock);\n"
+        "  }\n",
     )
     ram_txt = replace_once(
         ram_txt,
@@ -92,6 +150,7 @@ def patch_ramblock_async(ram_txt, replace_once):
         "    IOLockLock(rangeLock);\n"
         "    flushDraining = false;\n"
         "    IOLockWakeup(rangeLock, &flushDraining, false);\n"
+        "    IOLockWakeup(rangeLock, ranges, false);\n"
         "    IOLockUnlock(rangeLock);\n"
         "    IORWLockUnlock(flushRw);\n",
     )
@@ -118,10 +177,10 @@ def patch_ramblock_async(ram_txt, replace_once):
         "    int slot = -1;\n"
         "    for (unsigned k = 0; k < kRanges; ++k) {\n"
         "      if (!ranges[k].used) { if (slot < 0) slot = static_cast<int>(k); continue; }\n"
-        "      if (ranges[k].first <= last && first <= ranges[k].last) { IOLockUnlock(rangeLock); return false; }\n"
+        "      if (rangeConflicts(ranges[k], first, last, isWrite)) { IOLockUnlock(rangeLock); return false; }\n"
         "    }\n"
         "    if (slot < 0) { IOLockUnlock(rangeLock); return false; }\n"
-        "    ranges[slot] = {first, last, true};\n"
+        "    ranges[slot] = {first, last, true, isWrite};\n"
         "    if (isWrite) ++asyncWritesInflight;\n"
         "    IOLockUnlock(rangeLock);\n"
         "    return true;\n"
@@ -129,7 +188,9 @@ def patch_ramblock_async(ram_txt, replace_once):
         "  void giveAsyncRange(uint64_t first, uint64_t last, bool isWrite) {\n"
         "    IOLockLock(rangeLock);\n"
         "    for (unsigned k = 0; k < kRanges; ++k)\n"
-        "      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last) { ranges[k].used = false; break; }\n"
+        "      if (ranges[k].used && ranges[k].first == first && ranges[k].last == last && ranges[k].isWrite == isWrite) {\n"
+        "        ranges[k].used = false; break;\n"
+        "      }\n"
         "    if (isWrite) {\n"
         "      if (asyncWritesInflight > 0u) --asyncWritesInflight;\n"
         "      if (asyncWritesInflight == 0u && flushDraining) IOLockWakeup(rangeLock, &asyncWritesInflight, false);\n"
@@ -137,24 +198,7 @@ def patch_ramblock_async(ram_txt, replace_once):
         "    IOLockWakeup(rangeLock, ranges, false);\n"
         "    IOLockUnlock(rangeLock);\n"
         "  }\n"
-        "  void waitOverlappingWriteRanges(uint64_t first, uint64_t last) {\n"
-        "    if (__atomic_load_n(&asyncWritesInflight, __ATOMIC_ACQUIRE) == 0u) return;\n"
-        "    IOLockLock(rangeLock);\n"
-        "    for (;;) {\n"
-        "      bool conflict = false;\n"
-        "      if (asyncWritesInflight > 0u) {\n"
-        "        for (unsigned k = 0; k < kRanges; ++k) {\n"
-        "          if (ranges[k].used && ranges[k].first <= last && first <= ranges[k].last) {\n"
-        "            conflict = true; break;\n"
-        "          }\n"
-        "        }\n"
-        "      }\n"
-        "      if (!conflict) break;\n"
-        "      IOLockSleep(rangeLock, ranges, THREAD_UNINT);\n"
-        "    }\n"
-        "    IOLockUnlock(rangeLock);\n"
-        "  }\n"
-        "  static void ramAsyncComplete(void *ctx, int ok, uint32_t xferBytes) {\n"
+        "  static void ramAsyncComplete(void *ctx, int ok, uint32_t xferBytes, int quarantined) {\n"
         "    RamAsyncReq *req = static_cast<RamAsyncReq *>(ctx);\n"
         "    if (!req) return;\n"
         "    NativeRamBlock *self = req->self;\n"
@@ -213,7 +257,9 @@ def patch_ramblock_async(ram_txt, replace_once):
         "      buffer->complete(kIODirectionIn);\n"
         "      self->giveAsyncRange(firstPage, lastPage, false);\n"
         "    }\n"
-        "    self->giveStage(stageBuf);\n"
+        "    if (!quarantined) {\n"
+        "      self->giveStage(stageBuf);\n"
+        "    }\n"
         "    const uint64_t spent = mach_absolute_time() - entered;\n"
         "    __atomic_fetch_add(isWrite ? &native_data_io_writes : &native_data_io_reads, 1, __ATOMIC_RELAXED);\n"
         "    __atomic_fetch_add(isWrite ? &native_data_io_write_bytes : &native_data_io_read_bytes, bytes, __ATOMIC_RELAXED);\n"
@@ -317,6 +363,18 @@ def patch_ramblock_async(ram_txt, replace_once):
     )
     ram_txt = replace_once(
         ram_txt,
+        "  if (write) { takeRange(first, last); IORWLockRead(flushRw); }\n",
+        "  takeRangeMode(first, last, write);\n"
+        "  if (write) { IORWLockRead(flushRw); }\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
+        "  if (write) { IORWLockUnlock(flushRw); giveRange(first, last); }\n",
+        "  if (write) { IORWLockUnlock(flushRw); }\n"
+        "  giveRangeMode(first, last, write);\n",
+    )
+    ram_txt = replace_once(
+        ram_txt,
         "  if (direct) {\n"
         "    ++inflight;\n"
         "    IOLockUnlock(gate);\n"
@@ -326,10 +384,6 @@ def patch_ramblock_async(ram_txt, replace_once):
         "    IOLockUnlock(gate);\n"
         "    if (tryDirectAsync(buffer, block * 512, bytes, entered, gated - entered, completion)) {\n"
         "      return kIOReturnSuccess;\n"
-        "    }\n"
-        "    if (buffer->getDirection() == kIODirectionIn && bytes > 0u) {\n"
-        "      const uint64_t off0 = block * 512;\n"
-        "      waitOverlappingWriteRanges(off0 / 4096u, (off0 + bytes - 1u) / 4096u);\n"
         "    }\n"
         "    uint64_t done = 0, waited = gated - entered;\n",
     )

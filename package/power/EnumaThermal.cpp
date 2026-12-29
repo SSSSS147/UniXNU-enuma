@@ -71,8 +71,22 @@ static void thermal_worker(void *, wait_result_t)
     TsensWin t0, t1;
     const bool ok0 = t0.init(SM8250_TSENS0_TM_PHYS, 0x200ULL);
     const bool ok1 = t1.init(SM8250_TSENS1_TM_PHYS, 0x200ULL);
-    if (!ok0 && !ok1)
+    if (!ok0 && !ok1) {
+        // Never leave thermal inactive and allow full boost when both TSENS blocks fail to map.
+        struct enuma_thermal_ceilings ceil = {};
+        enuma_thermal_get_ceilings(ENUMA_THERMAL_FAILSAFE_LEVEL, &ceil);
+        __atomic_store_n(&enuma_thermal_state.cpu_max_khz[0], ceil.cpu_max_khz[0], __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.cpu_max_khz[1], ceil.cpu_max_khz[1], __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.cpu_max_khz[2], ceil.cpu_max_khz[2], __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.gpu_max_perf, ceil.gpu_max_perf, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.allow_boost, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.chg_max_fcc_ma, ceil.chg_max_fcc_ma, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_gpu_cap, ceil.gpu_max_perf, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_allow_boost, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.level, ENUMA_THERMAL_FAILSAFE_LEVEL, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_thermal_state.active, 1u, __ATOMIC_RELEASE);
         return;
+    }
 
     __atomic_store_n(&enuma_thermal_state.active, 1u, __ATOMIC_RELEASE);
 
@@ -130,8 +144,13 @@ static void thermal_worker(void *, wait_result_t)
 
         const int32_t cpu_max = (t_gold_prime > t_silver) ? t_gold_prime : t_silver;
         static struct enuma_tsens_failsafe g_tsens_fs = { 0u, 0u };
-        uint32_t next_level = enuma_thermal_eval_level(cur_level, cpu_max, t_gpu, t_soc_max, t_batt_dc);
+        uint32_t next_level = (mask0 == 0u && mask1 == 0u)
+            ? cur_level
+            : enuma_thermal_eval_level(cur_level, cpu_max, t_gpu, t_soc_max, t_batt_dc);
         next_level = enuma_thermal_apply_failsafe(&g_tsens_fs, mask0, mask1, next_level);
+        if ((mask0 == 0u && mask1 == 0u) && next_level < cur_level) {
+            next_level = cur_level;
+        }
         struct enuma_thermal_ceilings ceil = {};
         enuma_thermal_get_ceilings(next_level, &ceil);
         static struct enuma_thermal_glide g_glide = { 7u, 0u };

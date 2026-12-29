@@ -340,9 +340,12 @@ void enuma_rtc_worker(void *, wait_result_t)
         printf("enuma rtc: failed reading offset file (rc=%d len=%zu)\n", rd_file_rc, rec_len);
     }
 
-    // Phase C: poll every 2s and persist offset whenever NTP / Settings shifts wall clock >= 2s.
+    // Phase C: poll every 2s before initial offset sync, 15s once synced to cut idle wakeups.
     for (;;) {
-        IOSleep(2000u);
+        IOLockLock(g_state_lock);
+        const uint32_t sleep_ms = g_has_offset ? 15000u : 2000u;
+        IOLockUnlock(g_state_lock);
+        IOSleep(sleep_ms);
 
         uint32_t cur_raw = 0u;
         if (read_counter_safe(&cur_raw, nullptr) != ENUMA_RTC_OK) {

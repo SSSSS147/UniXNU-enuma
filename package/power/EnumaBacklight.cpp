@@ -174,7 +174,11 @@ private:
     bool m_blEnabled = true;
     volatile uint32_t m_stopWorker = 0u;
     uint32_t m_hwLevel = ENUMA_BL_INIT_LEVEL;
-    volatile uint32_t m_lastNonZeroLevel = ENUMA_BL_INIT_LEVEL;
+    volatile uint32_t m_userTargetLevel = ENUMA_BL_INIT_LEVEL;
+    volatile uint32_t m_powerOn = 1u;
+    volatile uint32_t m_lastWakeMs = 0u;
+    volatile uint32_t m_reqSeq = 0u;
+    volatile uint32_t m_reqMs = 0u;
     uint32_t m_publishedLevel = 0xFFFFFFFFu;
     uint8_t  m_blEnReg = 0x7Fu;
     uint32_t m_fadeFrom = ENUMA_BL_INIT_LEVEL;
@@ -182,13 +186,12 @@ private:
     uint64_t m_fadeStart = 0;
     uint64_t m_fadePeriod = 0;
     bool     m_fading = false;
-    volatile uint64_t m_request = 0;
 
     bool impersonate();
     void publishCalibration();
     void publishDisplayParameters(uint32_t value);
-    void hwSetBlEnable(bool enable);
-    void hwSetBrightness(uint32_t level);
+    bool hwSetBlEnable(bool enable);
+    bool hwSetBrightness(uint32_t level);
     bool initHardware();
     void beginFade(uint32_t goal, uint32_t milliseconds);
     void stepFade();
@@ -302,40 +305,48 @@ void EnumaBacklight::publishDisplayParameters(uint32_t value)
     OSSafeReleaseNULL(params);
 }
 
-void EnumaBacklight::hwSetBlEnable(bool enable)
+bool EnumaBacklight::hwSetBlEnable(bool enable)
 {
     if (!m_i2cReady)
-        return;
+        return false;
     uint8_t next = enable
         ? static_cast<uint8_t>(m_blEnReg | KTZ8866_BL_EN_BIT)
         : 0x00u;
     if (enable != m_blEnabled) {
-        (void)enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_EN, next);
+        if (enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_EN, next) != 0)
+            return false;
     }
     m_blEnabled = enable;
+    return true;
 }
 
-void EnumaBacklight::hwSetBrightness(uint32_t level)
+bool EnumaBacklight::hwSetBrightness(uint32_t level)
 {
-    if (!m_i2cReady) return;
+    if (!m_i2cReady) return false;
     if (level > ENUMA_BL_MAX_LEVEL) level = ENUMA_BL_MAX_LEVEL;
     if (level == 0u) {
-        (void)enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_LSB, 0u);
-        (void)enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_MSB, 0u);
-        if (m_blEnabled)
-            hwSetBlEnable(false);
+        int rc0 = enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_LSB, 0u);
+        int rc1 = enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_MSB, 0u);
+        if (rc0 != 0 || rc1 != 0)
+            return false;
+        if (m_blEnabled && !hwSetBlEnable(false))
+            return false;
         enuma_bl_diag[3] = 0u;
+        return true;
     } else {
         if (level < ENUMA_BL_MIN_LEVEL)
             level = ENUMA_BL_MIN_LEVEL;
-        m_lastNonZeroLevel = level;
+        // NEVER modify m_userTargetLevel here; fades pass intermediate dim values.
         uint8_t lsb = static_cast<uint8_t>(level & 0x07u);
         uint8_t msb = static_cast<uint8_t>((level >> 3) & 0xFFu);
-        (void)enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_LSB, lsb);
-        (void)enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_MSB, msb);
-        if (!m_blEnabled)
-            hwSetBlEnable(true);
+        int rc0 = enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_LSB, lsb);
+        int rc1 = enuma_geni_i2c_reg_write8(&m_i2c, KTZ8866_I2C_ADDR, KTZ8866_REG_BL_MSB, msb);
+        if (rc0 != 0 || rc1 != 0)
+            return false;
+        if (!m_blEnabled && !hwSetBlEnable(true))
+            return false;
         enuma_bl_diag[3] = level;
+        return true;
     }
 }
 
@@ -388,7 +399,7 @@ bool EnumaBacklight::initHardware()
         bl_hist_record(1u, cur, (cur > 0u && cur <= ENUMA_BL_MAX_LEVEL) ? cur : m_hwLevel);
         if (cur > 0u && cur <= ENUMA_BL_MAX_LEVEL) {
             m_hwLevel = cur;
-            m_lastNonZeroLevel = cur;
+            m_userTargetLevel = cur;
             m_hwSynced = true;
         }
     }
@@ -422,12 +433,12 @@ void EnumaBacklight::stepFade()
         const uint32_t prev = m_hwLevel;
         if (prev == 0u && next > 0u && &sheng_display_standby_notify)
             sheng_display_standby_notify(false);
-        hwSetBrightness(next);
-        __atomic_store_n(&m_hwLevel, next, __ATOMIC_RELEASE);
-        m_hwSynced = true;
-        if (next > 0u)
-            __atomic_store_n(&m_lastNonZeroLevel, next, __ATOMIC_RELEASE);
-        if (next == 0u && prev != 0u) {
+        const bool ok = hwSetBrightness(next);
+        if (ok) {
+            __atomic_store_n(&m_hwLevel, next, __ATOMIC_RELEASE);
+            m_hwSynced = true;
+        }
+        if (next == 0u && prev != 0u && ok) {
             if (&native_legacy_blank_display)
                 native_legacy_blank_display();
             if (&sheng_display_standby_notify)
@@ -470,21 +481,26 @@ void EnumaBacklight::workerLoop(void *arg, wait_result_t)
     EnumaBacklight *self = static_cast<EnumaBacklight *>(arg);
     if (!self)
         return;
+    uint32_t seenSeq = 0u;
     while (__atomic_load_n(&self->m_stopWorker, __ATOMIC_ACQUIRE) == 0u) {
-        const uint64_t req = __atomic_exchange_n(&self->m_request, 0ULL, __ATOMIC_ACQ_REL);
-        if (req >> 63) {
-            const uint32_t goal = static_cast<uint32_t>((req >> 16) & 0xFFFFu);
-            const uint32_t ms = static_cast<uint32_t>(req & 0xFFFFu);
+        const uint32_t curSeq = __atomic_load_n(&self->m_reqSeq, __ATOMIC_ACQUIRE);
+        if (curSeq != seenSeq) {
+            seenSeq = curSeq;
+            const bool pwr = (__atomic_load_n(&self->m_powerOn, __ATOMIC_ACQUIRE) != 0u);
+            const uint32_t target = __atomic_load_n(&self->m_userTargetLevel, __ATOMIC_ACQUIRE);
+            const uint32_t goal = pwr ? (target ? target : ENUMA_BL_INIT_LEVEL) : 0u;
+            const uint32_t ms = __atomic_load_n(&self->m_reqMs, __ATOMIC_ACQUIRE);
             self->beginFade(goal, ms);
         } else if (self->m_fading) {
             self->stepFade();
         }
         if (self->m_fading) {
             IOSleep(ENUMA_BL_FADE_STEP_MS);
-        } else if (__atomic_load_n(&self->m_request, __ATOMIC_ACQUIRE) == 0ULL &&
+        } else if (__atomic_load_n(&self->m_reqSeq, __ATOMIC_ACQUIRE) == seenSeq &&
                    __atomic_load_n(&self->m_stopWorker, __ATOMIC_ACQUIRE) == 0u) {
             assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&g_bl_wake)), THREAD_UNINT);
-            if (__atomic_exchange_n(&g_bl_wake, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            if (__atomic_exchange_n(&g_bl_wake, 0u, __ATOMIC_ACQ_REL) != 0u ||
+                __atomic_load_n(&self->m_reqSeq, __ATOMIC_ACQUIRE) != seenSeq) {
                 clear_wait(current_thread(), THREAD_AWAKENED);
             } else {
                 thread_block(THREAD_CONTINUE_NULL);
@@ -502,7 +518,8 @@ bool EnumaBacklight::start(IOService *provider)
     m_i2cReady = initHardware();
     m_fadeFrom = m_hwLevel;
     m_fadeTo = m_hwLevel;
-    __atomic_store_n(&m_lastNonZeroLevel, m_hwLevel ? m_hwLevel : ENUMA_BL_INIT_LEVEL, __ATOMIC_RELEASE);
+    __atomic_store_n(&m_userTargetLevel, m_hwLevel ? m_hwLevel : ENUMA_BL_INIT_LEVEL, __ATOMIC_RELEASE);
+    __atomic_store_n(&m_powerOn, m_hwLevel ? 1u : 0u, __ATOMIC_RELEASE);
 
     const bool impersonated = impersonate();
     if (impersonated) {
@@ -554,12 +571,16 @@ void EnumaBacklight::scheduleLevel(uint32_t goal, uint32_t milliseconds)
         goal = ENUMA_BL_MAX_LEVEL;
     if (milliseconds > 5000u)
         milliseconds = 5000u;
-    if (goal > 0u)
-        __atomic_store_n(&m_lastNonZeroLevel, goal, __ATOMIC_RELEASE);
-    // Lock-free handoff to async workerLoop: never block backboardd's setProperties() thread!
-    const uint64_t req = (1ULL << 63) | (static_cast<uint64_t>(goal) << 16) |
-                         static_cast<uint64_t>(milliseconds);
-    __atomic_store_n(&m_request, req, __ATOMIC_RELEASE);
+    if (goal > 0u) {
+        if (__atomic_load_n(&m_powerOn, __ATOMIC_ACQUIRE) == 0u)
+            __atomic_store_n(&m_lastWakeMs, bl_uptime_ms(), __ATOMIC_RELEASE);
+        __atomic_store_n(&m_userTargetLevel, goal, __ATOMIC_RELEASE);
+        __atomic_store_n(&m_powerOn, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&m_powerOn, 0u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&m_reqMs, milliseconds, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&m_reqSeq, 1u, __ATOMIC_RELEASE);
     bl_kick_worker();
     if (goal > 0u && &enuma_touch_wake)
         enuma_touch_wake();
@@ -571,13 +592,18 @@ void EnumaBacklight::setPower(bool on, uint32_t milliseconds)
         milliseconds = 5000u;
     uint32_t goal = 0u;
     if (on) {
-        const uint32_t last = __atomic_load_n(&m_lastNonZeroLevel, __ATOMIC_ACQUIRE);
-        goal = last ? last : ENUMA_BL_INIT_LEVEL;
+        const uint32_t target = __atomic_load_n(&m_userTargetLevel, __ATOMIC_ACQUIRE);
+        goal = target ? target : ENUMA_BL_INIT_LEVEL;
+        __atomic_store_n(&m_lastWakeMs, bl_uptime_ms(), __ATOMIC_RELEASE);
+        __atomic_store_n(&m_powerOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_bl_diag[5], goal, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&m_powerOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&enuma_bl_diag[5], 0u, __ATOMIC_RELAXED);
     }
-    const uint64_t req = (1ULL << 63) | (static_cast<uint64_t>(goal) << 16) |
-                         static_cast<uint64_t>(milliseconds);
     bl_hist_record(5u, on ? 1u : 0u, goal);
-    __atomic_store_n(&m_request, req, __ATOMIC_RELEASE);
+    __atomic_store_n(&m_reqMs, milliseconds, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&m_reqSeq, 1u, __ATOMIC_RELEASE);
     bl_kick_worker();
     if (on && &enuma_touch_wake)
         enuma_touch_wake();
@@ -610,10 +636,11 @@ IOReturn EnumaBacklight::setProperties(OSObject *properties)
     if (!brtObj) {
         if (OSNumber *nits = OSDynamicCast(OSNumber, src->getObject("brightness-nits"))) {
             const int32_t rawNits = static_cast<int32_t>(nits->unsigned32BitValue());
-            if (rawNits <= static_cast<int32_t>(ENUMA_BL_MIN_NITS << 16)) {
-                // 21H461 CoreBrightness emits dummy brightness-nits=0 and min-nits (2.0 nits = 131072)
-                // sidecar writes during boot/wake; unconditionally ignoring them prevents dropping
-                // low remembered brightness (e.g. lvl=52) down to lvl=10.
+            const uint32_t nowMs = bl_uptime_ms();
+            const uint32_t wakeMs = __atomic_load_n(&m_lastWakeMs, __ATOMIC_ACQUIRE);
+            const bool inTransient = (nowMs < 15000u) || (nowMs >= wakeMs && (nowMs - wakeMs) < 1500u);
+            if (rawNits <= 0 || (inTransient && rawNits <= static_cast<int32_t>(ENUMA_BL_MIN_NITS << 16))) {
+                // Only ignore CoreBrightness dummy <=2-nit sidecar writes during boot/wake transient window.
                 bl_hist_record(2u, static_cast<uint32_t>(rawNits), m_hwLevel);
                 return kIOReturnSuccess;
             }
@@ -671,7 +698,7 @@ IOReturn EnumaBacklight::setProperties(OSObject *properties)
         }
         if (validCtrl) {
             if (ctrlOn) {
-                const uint32_t last = __atomic_load_n(&m_lastNonZeroLevel, __ATOMIC_ACQUIRE);
+                const uint32_t last = __atomic_load_n(&m_userTargetLevel, __ATOMIC_ACQUIRE);
                 recordWakeDiag(last ? last : ENUMA_BL_INIT_LEVEL, static_cast<uint32_t>(milliseconds));
             }
             __atomic_fetch_add(&enuma_bl_diag[7], 1u, __ATOMIC_RELAXED);
@@ -682,6 +709,14 @@ IOReturn EnumaBacklight::setProperties(OSObject *properties)
         }
     }
     return kIOReturnSuccess;
+}
+
+extern "C" int enuma_backlight_is_on(void)
+{
+    EnumaBacklight *bl = __atomic_load_n(&gActiveBacklight, __ATOMIC_ACQUIRE);
+    if (!bl)
+        return 1;
+    return __atomic_load_n(&enuma_bl_diag[5], __ATOMIC_RELAXED) != 0u ? 1 : 0;
 }
 
 extern "C" void enuma_backlight_set_power(bool on)

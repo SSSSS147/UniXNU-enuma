@@ -2190,9 +2190,11 @@ int sm8250_lpass_audio_probe_q6core(struct sm8250_lpass_audio *ctx)
     return ctx->q6core_ready ? LPASS_OK : LPASS_ERR_STATE;
 }
 
-static int wait_for_apr_rsp(struct sm8250_lpass_audio *ctx,
-                            uint32_t expected_opcode,
-                            uint32_t expected_cmd_opcode)
+static int wait_for_apr_rsp_token(struct sm8250_lpass_audio *ctx,
+                                  uint32_t expected_opcode,
+                                  uint32_t expected_cmd_opcode,
+                                  uint32_t expected_token,
+                                  int check_token)
 {
     if (!ctx || !ctx->ops || !ctx->ops->recv_apr) {
         return LPASS_OK;
@@ -2213,6 +2215,9 @@ static int wait_for_apr_rsp(struct sm8250_lpass_audio *ctx,
                 int dec_ok = (apr_decode_header(rx, rx_len, &rx_hdr) == LPASS_OK);
                 int hrc = sm8250_lpass_audio_handle_apr_rx(ctx, rx, rx_len);
                 if (dec_ok && rx_hdr.opcode == expected_opcode) {
+                    if (check_token && rx_hdr.token != expected_token) {
+                        continue;
+                    }
                     if (expected_opcode == APR_BASIC_RSP_RESULT && expected_cmd_opcode != 0u) {
                         size_t hdr_bytes = (size_t)(((rx_hdr.hdr_field >> 4) & 0x0Fu) * 4u);
                         if (hdr_bytes < APR_HDR_SIZE || hdr_bytes > (size_t)rx_hdr.pkt_size) {
@@ -2242,6 +2247,13 @@ static int wait_for_apr_rsp(struct sm8250_lpass_audio *ctx,
         }
     }
     return LPASS_ERR_IO;
+}
+
+static int wait_for_apr_rsp(struct sm8250_lpass_audio *ctx,
+                            uint32_t expected_opcode,
+                            uint32_t expected_cmd_opcode)
+{
+    return wait_for_apr_rsp_token(ctx, expected_opcode, expected_cmd_opcode, 0u, 0);
 }
 
 int sm8250_lpass_audio_start_tdm(struct sm8250_lpass_audio *ctx,
@@ -2565,12 +2577,18 @@ int sm8250_lpass_audio_unmap_tx_buffer(struct sm8250_lpass_audio *ctx)
 
     uint8_t pkt[64];
     size_t len = 0u;
-    int rc = q6asm_build_mem_unmap_regions(pkt, sizeof(pkt), ctx->next_token++,
+    uint32_t tok = ctx->next_token++;
+    int rc = q6asm_build_mem_unmap_regions(pkt, sizeof(pkt), tok,
                                            ctx->tx_asm_session_id,
                                            ctx->tx_mem_map_handle, &len);
     if (rc != LPASS_OK) return rc;
+    rc = send_apr_and_notify(ctx, pkt, len);
+    if (rc != LPASS_OK) return rc;
+    rc = wait_for_apr_rsp_token(ctx, APR_BASIC_RSP_RESULT,
+                                ASM_CMD_SHARED_MEM_UNMAP_REGIONS, tok, 1);
+    if (rc != LPASS_OK) return rc;
     ctx->tx_mem_map_handle = 0u;
-    return send_apr_and_notify(ctx, pkt, len);
+    return LPASS_OK;
 }
 
 int sm8250_lpass_audio_enable_bolero_clocks(struct sm8250_lpass_audio *ctx,
@@ -2808,35 +2826,48 @@ int sm8250_lpass_audio_stop_tx_capture(struct sm8250_lpass_audio *ctx)
 
     uint8_t pkt[64];
     size_t len = 0u;
-    int rc = q6asm_build_pause(pkt, sizeof(pkt), ctx->next_token++,
+    int first_err = LPASS_OK;
+    uint32_t tok = ctx->next_token++;
+    int rc = q6asm_build_pause(pkt, sizeof(pkt), tok,
                                ctx->tx_asm_session_id, ctx->tx_asm_stream_id, &len);
-    if (rc == LPASS_OK) {
-        (void)send_apr_and_notify(ctx, pkt, len);
+    if (rc == LPASS_OK && send_apr_and_notify(ctx, pkt, len) == LPASS_OK) {
+        int arc = wait_for_apr_rsp_token(ctx, APR_BASIC_RSP_RESULT, ASM_STREAM_CMD_PAUSE, tok, 1);
+        if (arc != LPASS_OK && first_err == LPASS_OK) first_err = arc;
     }
 
-    rc = q6asm_build_close(pkt, sizeof(pkt), ctx->next_token++,
+    tok = ctx->next_token++;
+    rc = q6asm_build_close(pkt, sizeof(pkt), tok,
                            ctx->tx_asm_session_id, ctx->tx_asm_stream_id, &len);
     if (rc != LPASS_OK) return rc;
     rc = send_apr_and_notify(ctx, pkt, len);
     if (rc != LPASS_OK) return rc;
+    rc = wait_for_apr_rsp_token(ctx, APR_BASIC_RSP_RESULT, ASM_STREAM_CMD_CLOSE, tok, 1);
+    if (rc != LPASS_OK && first_err == LPASS_OK) first_err = rc;
 
     if (ctx->tx_adm_copp_id != 0u) {
-        rc = q6adm_build_device_close_v5(pkt, sizeof(pkt), ctx->next_token++,
+        tok = ctx->next_token++;
+        rc = q6adm_build_device_close_v5(pkt, sizeof(pkt), tok,
                                          ctx->tx_adm_copp_id, &len);
-        if (rc == LPASS_OK) {
-            (void)send_apr_and_notify(ctx, pkt, len);
+        if (rc == LPASS_OK && send_apr_and_notify(ctx, pkt, len) == LPASS_OK) {
+            int arc = wait_for_apr_rsp_token(ctx, APR_BASIC_RSP_RESULT, ADM_CMD_DEVICE_CLOSE_V5, tok, 1);
+            if (arc != LPASS_OK && first_err == LPASS_OK) first_err = arc;
         }
         ctx->tx_adm_copp_id = 0u;
     }
 
-    rc = q6afe_build_port_cmd(pkt, sizeof(pkt), ctx->next_token++,
+    tok = ctx->next_token++;
+    rc = q6afe_build_port_cmd(pkt, sizeof(pkt), tok,
                               ctx->tx_afe_port_id, AFE_PORT_CMD_DEVICE_STOP, &len);
     if (rc != LPASS_OK) return rc;
     rc = send_apr_and_notify(ctx, pkt, len);
     if (rc != LPASS_OK) return rc;
+    rc = wait_for_apr_rsp_token(ctx, APR_BASIC_RSP_RESULT, AFE_PORT_CMD_DEVICE_STOP, tok, 1);
+    if (rc != LPASS_OK && first_err == LPASS_OK) first_err = rc;
 
-    ctx->tx_active = 0u;
-    return LPASS_OK;
+    if (first_err == LPASS_OK) {
+        ctx->tx_active = 0u;
+    }
+    return first_err;
 }
 
 int sm8250_lpass_audio_stop(struct sm8250_lpass_audio *ctx)

@@ -649,6 +649,39 @@ static void test_wb_descriptor_eligibility(void)
     printf("PASS test_wb_descriptor_eligibility\n");
 }
 
+static void test_wave1_range_locks_and_wb_flags(void)
+{
+    /* Shared reads coexist on overlapping ranges */
+    assert(!enuma_rb_range_conflicts(10u, 20u, false, 15u, 25u, false));
+    /* Read vs write conflicts on overlap, not on disjoint */
+    assert(enuma_rb_range_conflicts(10u, 20u, false, 20u, 25u, true));
+    assert(enuma_rb_range_conflicts(10u, 20u, true, 10u, 10u, false));
+    assert(!enuma_rb_range_conflicts(10u, 20u, false, 21u, 30u, true));
+    /* Write vs write conflicts on overlap */
+    assert(enuma_rb_range_conflicts(10u, 20u, true, 15u, 16u, true));
+    assert(!enuma_rb_range_conflicts(10u, 20u, true, 21u, 30u, true));
+
+    /* Empty-queue 0 -> non-0 wakeup rule */
+    assert(enuma_ufs_async_need_wake(0u) == true);
+    assert(enuma_ufs_async_need_wake(1u << 3) == false);
+
+    /* Earliest deadline scan across active async slots */
+    struct enuma_ufs_async_tracker t;
+    enuma_ufs_async_tracker_init(&t);
+    assert(enuma_ufs_async_earliest_deadline(&t) == 0u);
+    assert(enuma_ufs_async_submit(&t, 2u, 0u, ENUMA_UFS_DIR_READ, 0x28u, false, false, 0u, 1u, 4096u, 5000u, 0, 0, mock_async_complete_cb));
+    assert(enuma_ufs_async_submit(&t, 5u, 0u, ENUMA_UFS_DIR_READ, 0x28u, false, false, 1u, 1u, 4096u, 3000u, 0, 0, mock_async_complete_cb));
+    assert(enuma_ufs_async_submit(&t, 7u, 0u, ENUMA_UFS_DIR_READ, 0x28u, false, false, 2u, 1u, 4096u, 4000u, 0, 0, mock_async_complete_cb));
+    assert(enuma_ufs_async_earliest_deadline(&t) == 3000u);
+
+    /* Independent WriteBooster 3-flag diag encoding */
+    assert(enuma_ufs_wb_flag_diag(true, true, true, 1u, 1u, 1u) == 0x77u);
+    assert(enuma_ufs_wb_flag_diag(true, true, false, 1u, 0u, 1u) == 0x53u);
+    assert(enuma_ufs_wb_flag_diag(false, false, false, 0u, 0u, 0u) == 0x00u);
+
+    printf("PASS test_wave1_range_locks_and_wb_flags\n");
+}
+
 int main(void)
 {
     test_prdt_packing();
@@ -663,6 +696,7 @@ int main(void)
     test_async_ooo_completion_and_invariants();
     test_slot_pool_batch_take_free();
     test_wb_descriptor_eligibility();
+    test_wave1_range_locks_and_wb_flags();
     printf("ALL UFS QUEUE TESTS PASS\n");
     return 0;
 }

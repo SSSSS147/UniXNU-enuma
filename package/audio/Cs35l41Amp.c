@@ -723,18 +723,24 @@ int cs35l41_array_set_power(struct cs35l41_amp amps[ENUMA_CS35L41_COUNT], int en
 {
     if (!amps) return CS35L41_ERR_PARAM;
     if (!enable) {
+        int first_err = CS35L41_OK;
         for (unsigned i = 0; i < ENUMA_CS35L41_COUNT; ++i) {
             int rc = cs35l41_set_power(&amps[i], 0);
-            if (rc != CS35L41_OK) return rc;
+            if (rc != CS35L41_OK && first_err == CS35L41_OK) first_err = rc;
         }
-        return CS35L41_OK;
+        return first_err;
     }
 
     /* Sequential power-up across all 8 CS35L41 amps to avoid simultaneous
      * 8x boost/Class-D calibration inrush on VBAT (fixed 8.0V boost, VPBR off). */
     for (unsigned i = 0; i < ENUMA_CS35L41_COUNT; ++i) {
         int rc = cs35l41_set_power(&amps[i], 1);
-        if (rc != CS35L41_OK) return rc;
+        if (rc != CS35L41_OK) {
+            for (int j = (int)i - 1; j >= 0; --j) {
+                (void)cs35l41_set_power(&amps[j], 0);
+            }
+            return rc;
+        }
     }
     return CS35L41_OK;
 }

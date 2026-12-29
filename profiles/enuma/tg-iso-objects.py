@@ -76,6 +76,17 @@ def apply_series(stage_tree, rel, output):
                      f"--include={rel}", str(patch)],
                     cwd=stage_tree, env=git_env, check=True,
                 )
+            else:
+                rev = subprocess.run(
+                    ["git", "apply", "--reverse", "--check", "--ignore-whitespace",
+                     f"--include={rel}", str(patch)],
+                    cwd=stage_tree, env=git_env,
+                    capture_output=True, text=True,
+                )
+                if rev.returncode != 0:
+                    raise RuntimeError(
+                        f"tg-iso patch failed to apply cleanly: {patch.name} ({rel}): {proc.stderr.strip()}"
+                    )
 
 
 TG_ISO_IMPL = r"""
@@ -268,7 +279,7 @@ def stage_coalition(text):
 
 
 def stage_task(text):
-    return replace_once(
+    text = replace_once(
         text,
         "#if CONFIG_COALITIONS\n"
         "\ttask_release_coalitions(task);\n"
@@ -282,6 +293,38 @@ def stage_task(text):
         "#endif /* CONFIG_THREAD_GROUPS */\n",
         "task.c",
     )
+    text = replace_once(
+        text,
+        "\t\tif (original_task_info_count > TASK_VM_INFO_COUNT) {\n"
+        "\t\t\t/*\n"
+        "\t\t\t * Some iOS apps pass an incorrect value for\n"
+        "\t\t\t * task_info_count, expressed in number of bytes\n"
+        "\t\t\t * instead of number of \"natural_t\" elements, which\n"
+        "\t\t\t * can lead to binary compatibility issues (including\n"
+        "\t\t\t * stack corruption) when the data structure is\n"
+        "\t\t\t * expanded in the future.\n"
+        "\t\t\t * Let's make this potential issue visible by\n"
+        "\t\t\t * logging about it...\n"
+        "\t\t\t */\n"
+        "\t\t\tprintf(\"%s:%d %d[%s] task_info(flavor=%d) possibly invalid \"\n"
+        "\t\t\t    \"task_info_count=%d > TASK_VM_INFO_COUNT=%d platform %d sdk \"\n"
+        "\t\t\t    \"%d.%d.%d - please use TASK_VM_INFO_COUNT.\\n\",\n"
+        "\t\t\t    __FUNCTION__, __LINE__, proc_pid(p), proc_name_address(p),\n"
+        "\t\t\t    flavor, original_task_info_count, TASK_VM_INFO_COUNT,\n"
+        "\t\t\t    platform, (sdk >> 16), ((sdk >> 8) & 0xff), (sdk & 0xff));\n",
+        "\t\tif (original_task_info_count > TASK_VM_INFO_COUNT) {\n"
+        "\t\t\tstatic uint32_t _enuma_vm_info_warn_count = 0;\n"
+        "\t\t\tif ((sdk >> 16) < 18 && __atomic_fetch_add(&_enuma_vm_info_warn_count, 1u, __ATOMIC_RELAXED) < 1u) {\n"
+        "\t\t\t\tprintf(\"%s:%d %d[%s] task_info(flavor=%d) possibly invalid \"\n"
+        "\t\t\t\t    \"task_info_count=%d > TASK_VM_INFO_COUNT=%d platform %d sdk \"\n"
+        "\t\t\t\t    \"%d.%d.%d - please use TASK_VM_INFO_COUNT.\\n\",\n"
+        "\t\t\t\t    __FUNCTION__, __LINE__, proc_pid(p), proc_name_address(p),\n"
+        "\t\t\t\t    flavor, original_task_info_count, TASK_VM_INFO_COUNT,\n"
+        "\t\t\t\t    platform, (sdk >> 16), ((sdk >> 8) & 0xff), (sdk & 0xff));\n"
+        "\t\t\t}\n",
+        "task.c",
+    )
+    return text
 
 
 def build(headers, output):

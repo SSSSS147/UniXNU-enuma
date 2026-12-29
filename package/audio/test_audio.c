@@ -1642,6 +1642,7 @@ struct mock_tx_apr_ctx {
     uint64_t last_read_phys;
     uint32_t pending_rsp_opcode;
     uint32_t pending_rsp_cmd;
+    uint32_t pending_rsp_token;
     uint8_t pending_rsp_svc;
 };
 
@@ -1656,6 +1657,7 @@ static int mock_tx_send_apr(void *ctx, const uint8_t *pkt, size_t len)
     m->tx_count++;
     m->pending_rsp_svc = hdr.dest_svc;
     m->pending_rsp_cmd = hdr.opcode;
+    m->pending_rsp_token = hdr.token;
     if (hdr.opcode == AFE_SVC_CMD_HW_VOTE) {
         m->pending_rsp_opcode = AFE_SVC_CMDRSP_HW_VOTE;
     } else if (hdr.opcode == ADM_CMD_DEVICE_OPEN_V5) {
@@ -1679,7 +1681,7 @@ static int mock_tx_send_apr(void *ctx, const uint8_t *pkt, size_t len)
                hdr.opcode == ASM_STREAM_CMD_CLOSE ||
                hdr.opcode == ADM_CMD_DEVICE_CLOSE_V5 ||
                hdr.opcode == AFE_PORT_CMD_DEVICE_STOP) {
-        m->pending_rsp_opcode = 0u;
+        m->pending_rsp_opcode = APR_BASIC_RSP_RESULT;
     } else {
         m->pending_rsp_opcode = APR_BASIC_RSP_RESULT;
     }
@@ -1695,6 +1697,7 @@ static int mock_tx_recv_apr(void *ctx, uint8_t *buf, size_t cap, size_t *out_len
     }
     uint32_t op = m->pending_rsp_opcode;
     uint32_t cmd = m->pending_rsp_cmd;
+    uint32_t tok = m->pending_rsp_token;
     uint8_t svc = m->pending_rsp_svc;
     m->pending_rsp_opcode = 0u;
     struct apr_pkt_hdr hdr;
@@ -1704,6 +1707,7 @@ static int mock_tx_recv_apr(void *ctx, uint8_t *buf, size_t cap, size_t *out_len
     hdr.src_domain = APR_DOMAIN_ADSP;
     hdr.dest_svc = svc;
     hdr.dest_domain = APR_DOMAIN_APPS;
+    hdr.token = tok;
     hdr.opcode = op;
     uint8_t pl[8];
     memset(pl, 0, sizeof(pl));
@@ -2710,6 +2714,102 @@ static void test_audio_spin_octa_rotation(void)
     printf("PASS: test_audio_spin_octa_rotation\n");
 }
 
+struct unmap_mock_ctx {
+    uint32_t last_token;
+    uint32_t last_opcode;
+    int emit_wrong_token_first;
+    int emitted;
+    int fail_unmap;
+    uint8_t pending_rsp[64];
+    size_t pending_len;
+};
+
+static int unmap_mock_send(void *vctx, const uint8_t *pkt, size_t len)
+{
+    struct unmap_mock_ctx *m = (struct unmap_mock_ctx *)vctx;
+    struct apr_pkt_hdr hdr;
+    assert(apr_decode_header(pkt, len, &hdr) == LPASS_OK);
+    m->last_token = hdr.token;
+    m->last_opcode = hdr.opcode;
+    m->emitted = 0;
+    if (m->fail_unmap) {
+        m->pending_len = 0u;
+        return LPASS_OK;
+    }
+    /* Build APR_BASIC_RSP_RESULT with status=0 and cmd=hdr.opcode */
+    uint32_t rsp_tok = hdr.token;
+    memset(m->pending_rsp, 0, sizeof(m->pending_rsp));
+    put_le16(&m->pending_rsp[0], 0x0150u); /* ver=0, hdr_words=5, msg_type=1 */
+    put_le16(&m->pending_rsp[2], 28u);
+    put_le32(&m->pending_rsp[12], rsp_tok);
+    put_le32(&m->pending_rsp[16], APR_BASIC_RSP_RESULT);
+    put_le32(&m->pending_rsp[20], hdr.opcode);
+    put_le32(&m->pending_rsp[24], 0u); /* status OK */
+    m->pending_len = 28u;
+    return LPASS_OK;
+}
+
+static int unmap_mock_recv(void *vctx, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    struct unmap_mock_ctx *m = (struct unmap_mock_ctx *)vctx;
+    if (m->pending_len == 0u || m->emitted || cap < m->pending_len) {
+        return LPASS_ERR_NOENT;
+    }
+    if (m->emit_wrong_token_first) {
+        m->emit_wrong_token_first = 0;
+        memcpy(buf, m->pending_rsp, m->pending_len);
+        put_le32(&buf[12], m->last_token + 99u); /* wrong token */
+        *out_len = m->pending_len;
+        return LPASS_OK;
+    }
+    memcpy(buf, m->pending_rsp, m->pending_len);
+    *out_len = m->pending_len;
+    m->emitted = 1;
+    return LPASS_OK;
+}
+
+static void unmap_mock_delay(void *vctx, unsigned us)
+{
+    (void)vctx;
+    (void)us;
+}
+
+static void test_tx_unmap_ack_and_token(void)
+{
+    struct unmap_mock_ctx m;
+    memset(&m, 0, sizeof(m));
+    struct sm8250_lpass_transport_ops ops = {
+        .ctx = &m,
+        .pil_boot_adsp = 0,
+        .glink_open = 0,
+        .send_apr = unmap_mock_send,
+        .recv_apr = unmap_mock_recv,
+        .ring_ipcc = 0,
+        .delay_us = unmap_mock_delay,
+    };
+    struct sm8250_lpass_audio lpass;
+    memset(&lpass, 0, sizeof(lpass));
+    lpass.ops = &ops;
+    lpass.state = LPASS_STATE_APR_READY;
+    lpass.next_token = 10u;
+    lpass.tx_asm_session_id = 2u;
+    lpass.tx_mem_map_handle = 0xDEADBEEFu;
+
+    /* 1. Timeout/missing ACK must fail and preserve tx_mem_map_handle */
+    m.fail_unmap = 1;
+    assert(sm8250_lpass_audio_unmap_tx_buffer(&lpass) != LPASS_OK);
+    assert(lpass.tx_mem_map_handle == 0xDEADBEEFu);
+
+    /* 2. Wrong token ignored; matching token clears tx_mem_map_handle */
+    m.fail_unmap = 0;
+    m.emit_wrong_token_first = 1;
+    assert(sm8250_lpass_audio_unmap_tx_buffer(&lpass) == LPASS_OK);
+    assert(lpass.tx_mem_map_handle == 0u);
+    assert(m.last_opcode == ASM_CMD_SHARED_MEM_UNMAP_REGIONS);
+
+    printf("PASS: test_tx_unmap_ack_and_token\n");
+}
+
 int main(void)
 {
     test_cs35l41_octa_probe_and_config();
@@ -2730,6 +2830,7 @@ int main(void)
     test_stage_a_volume_limiter_and_cs35l41_headroom();
     test_wave2a_audio_guard_and_q30_crossover();
     test_audio_spin_octa_rotation();
+    test_tx_unmap_ack_and_token();
     printf("ALL ENUMA AUDIO HOST TESTS PASSED\n");
     return 0;
 }

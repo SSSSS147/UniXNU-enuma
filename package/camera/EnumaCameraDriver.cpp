@@ -591,13 +591,10 @@ struct CamSmmuState {
     bool new_bank;
 };
 
-static bool cam_smmu_overlaps(uint32_t smr, uint32_t id, uint32_t mask)
-{
-    return (((id ^ (smr & 0x7FFFu)) & ~(((smr >> 16) & 0x7FFFu) | mask) & 0x7FFFu) == 0u);
-}
-
 static int cam_smmu_route_ife(CamSmmuState &s)
 {
+    // Read-only discovery: NEVER write HYP-protected apps-smmu GR0/GR1 from XNU EL1 on SM8250.
+    // All 4 CAMSS IFE-lite SIDs (0x800, 0x801, 0x840, 0x841) must be pre-routed by UEFI ArmSmmuDetachLib.
     s = {};
     for (unsigned i = 0u; i < 4u; ++i) s.slots[i] = 0xFFFFu;
     s.bank = 0xFFFFu;
@@ -605,12 +602,10 @@ static int cam_smmu_route_ife(CamSmmuState &s)
     if (!s.map || !s.va) return -1;
 
     auto sr = [&](uint32_t off) -> uint32_t { return s.va[off / 4u]; };
-    auto sw = [&](uint32_t off, uint32_t v) { s.va[off / 4u] = v; cam_dsb(); };
     const uint32_t cr0 = sr(0x00u), id0 = sr(0x20u), id1 = sr(0x24u);
     if ((cr0 & (1u << 3)) != 0u) return -2;
     const uint32_t streams = id0 & 0xFFu;
     const uint32_t banks = id1 & 0xFFu;
-    const uint32_t ns2 = (id1 >> 16) & 0xFFu;
     s.shift = ((id1 >> 31) != 0u) ? 16u : 12u;
     s.pages = 2u << ((id1 >> 28) & 7u);
     auto cb_off = [&](uint32_t i) -> uint32_t { return (s.pages + i) << s.shift; };
@@ -619,107 +614,43 @@ static int cam_smmu_route_ife(CamSmmuState &s)
         return -3;
     }
     static const uint32_t kSids[4] = { 0x800u, 0x801u, 0x840u, 0x841u };
-    const uint32_t kMask = 0x400u;
-    bool free_slot[128] = {};
-    bool used_bank[128] = {};
-    uint32_t shared_bank = 0xFFFFu;
-    uint32_t n_free = 0u;
-    for (uint32_t i = 0u; i < streams; ++i) {
-        uint32_t smr = sr(0x800u + 4u * i);
-        uint32_t s2cr = sr(0xC00u + 4u * i);
-        if ((smr & (1u << 31)) == 0u) {
-            free_slot[i] = true;
-            ++n_free;
-            continue;
-        }
-        bool tr = (((s2cr >> 16) & 3u) == 0u) && ((s2cr & 0xFFu) < banks);
-        uint32_t cb = s2cr & 0xFFu;
-        if (tr) used_bank[cb] = true;
-        for (uint32_t sid : kSids) {
-            if (cam_smmu_overlaps(smr, sid, kMask)) return -4;
-        }
-        // Never touch enuma active CBs (CB4 DPU, CB6 WiFi/USB, CB7 BB, CB8 Venus).
-        if (tr && shared_bank == 0xFFFFu && cb != 4u && cb != 6u && cb != 7u && cb != 8u &&
-            sr((1u << s.shift) + 4u * cb) == 0x10000u && (sr(cb_off(cb)) & 1u) == 0u) {
-            shared_bank = cb;
-        }
-    }
-    if (n_free < 4u) return -5;
-    if (shared_bank != 0xFFFFu) {
-        s.bank = shared_bank;
-    } else {
-        for (uint32_t i = ns2; i < banks; ++i) {
-            if (i == 4u || i == 6u || i == 7u || i == 8u) continue;
-            if (!used_bank[i] && (sr(cb_off(i)) & 1u) == 0u &&
-                (sr(cb_off(i) + 0x58u) & 0xC00001FEu) == 0u) {
-                s.bank = i;
+    uint32_t routed = 0u;
+    uint32_t found_cb = 0xFFFFu;
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        for (uint32_t i = 0u; i < streams; ++i) {
+            uint32_t smr = sr(0x800u + 4u * i);
+            uint32_t s2cr = sr(0xC00u + 4u * i);
+            if ((smr & (1u << 31)) == 0u) continue;
+            uint32_t sid = smr & 0x7FFFu;
+            uint32_t mask = (smr >> 16) & 0x7FFFu;
+            if ((sid & ~mask) != (kSids[n] & ~mask)) continue;
+            uint32_t type = (s2cr >> 16) & 3u;
+            uint32_t cb = s2cr & 0xFFu;
+            if (type == 0u && cb < banks && (sr(cb_off(cb)) & 1u) == 0u) {
+                routed |= (1u << n);
+                s.slots[n] = i;
+                found_cb = cb;
                 break;
             }
         }
-        if (s.bank == 0xFFFFu) return -6;
-        s.old_bank[0] = sr(cb_off(s.bank));
-        s.old_bank[1] = sr((1u << s.shift) + 0x800u + 4u * s.bank);
-        s.old_bank[2] = sr((1u << s.shift) + 4u * s.bank);
-        s.new_bank = true;
-        sw(cb_off(s.bank), 0u);
-        sw((1u << s.shift) + 0x800u + 4u * s.bank, 1u);
-        sw((1u << s.shift) + 4u * s.bank, 0x10000u);
-        if (sr(cb_off(s.bank)) != 0u || sr((1u << s.shift) + 4u * s.bank) != 0x10000u) return -7;
     }
-    uint32_t routed = 0u, next = 0u;
-    for (uint32_t n = 0u; n < 4u; ++n) {
-        while (next < streams && !free_slot[next]) ++next;
-        if (next >= streams) break;
-        uint32_t slot = next++;
-        s.slots[n] = slot;
-        s.old_s2cr[n] = sr(0xC00u + 4u * slot);
-        sw(0xC00u + 4u * slot, s.bank);
-        if ((sr(0xC00u + 4u * slot) & 0x300FFu) != s.bank) {
-            sw(0xC00u + 4u * slot, s.old_s2cr[n]);
-            s.slots[n] = 0xFFFFu;
-            continue;
-        }
-        uint32_t masked = 0x80000000u | (kMask << 16) | kSids[n];
-        sw(0x800u + 4u * slot, masked);
-        if (sr(0x800u + 4u * slot) == masked) {
-            routed |= (1u << n);
-            continue;
-        }
-        uint32_t exact = 0x80000000u | kSids[n];
-        sw(0x800u + 4u * slot, exact);
-        if (sr(0x800u + 4u * slot) == exact) {
-            routed |= (1u << n);
-            continue;
-        }
-        sw(0x800u + 4u * slot, 0u);
-        sw(0xC00u + 4u * slot, s.old_s2cr[n]);
-        s.slots[n] = 0xFFFFu;
+    if (routed != 0x0Fu) {
+        return -9; // Require ALL 4 CAMSS SIDs routed to pass-through CB by UEFI
     }
-    return (routed != 0u) ? static_cast<int>(routed) : -9;
+    s.bank = found_cb;
+    return static_cast<int>(routed);
 }
 
 static uint32_t cam_smmu_unroute_ife(CamSmmuState &s)
 {
     uint32_t fsr = 0u;
-    if (s.va) {
-        auto sr = [&](uint32_t off) -> uint32_t { return s.va[off / 4u]; };
-        auto sw = [&](uint32_t off, uint32_t v) { s.va[off / 4u] = v; cam_dsb(); };
-        if (s.bank != 0xFFFFu) {
-            fsr = sr(((s.pages + s.bank) << s.shift) + 0x58u);
-        }
-        for (uint32_t n = 0u; n < 4u; ++n) {
-            if (s.slots[n] == 0xFFFFu) continue;
-            sw(0x800u + 4u * s.slots[n], 0u);
-            sw(0xC00u + 4u * s.slots[n], s.old_s2cr[n]);
-            s.slots[n] = 0xFFFFu;
-        }
-        if (s.new_bank) {
-            sw((1u << s.shift) + 4u * s.bank, s.old_bank[2]);
-            sw((1u << s.shift) + 0x800u + 4u * s.bank, s.old_bank[1]);
-            sw((s.pages + s.bank) << s.shift, s.old_bank[0]);
-            s.new_bank = false;
-        }
+    if (s.va && s.bank != 0xFFFFu) {
+        fsr = s.va[((s.pages + s.bank) << s.shift) / 4u + 0x58u / 4u];
     }
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        s.slots[n] = 0xFFFFu;
+    }
+    s.new_bank = false;
     if (s.map) {
         s.map->release();
         s.map = nullptr;
@@ -1732,14 +1663,32 @@ extern "C" IOMemoryDescriptor *enuma_camera_memory(uint32_t type)
 
 extern "C" int enuma_camera_request(uint32_t selector, uint32_t a, uint32_t b)
 {
+    static volatile uint32_t s_stream_owner = 0u;
     if (!g_c5_ctl) return -1;
     switch (selector) {
     case EnumaCameraStart: {
+        const uint32_t cam_slot = (a <= 1u) ? a : 0u;
+        const uint32_t owner = b;
         c5_lock();
         if (__atomic_load_n(&g_c5_running, __ATOMIC_ACQUIRE) != 0u) {
-            c5_unlock();
-            return 1; /* busy */
+            if (g_c5_ctl->active_camera != cam_slot) {
+                __atomic_store_n(&g_c5_stop_req, 1u, __ATOMIC_RELEASE);
+                c5_unlock();
+                for (unsigned w = 0u; w < 200u && __atomic_load_n(&g_c5_running, __ATOMIC_ACQUIRE) != 0u; ++w) {
+                    IOSleep(10u);
+                }
+                c5_lock();
+                if (__atomic_load_n(&g_c5_running, __ATOMIC_ACQUIRE) != 0u) {
+                    c5_unlock();
+                    return 1; /* timed out waiting for old slot to stop */
+                }
+            } else {
+                c5_unlock();
+                return 1; /* busy */
+            }
         }
+        g_c5_ctl->active_camera = cam_slot;
+        __atomic_store_n(&s_stream_owner, owner, __ATOMIC_RELEASE);
         __atomic_store_n(&g_c5_stop_req, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_c5_running, 1u, __ATOMIC_RELEASE);
         c5_unlock();
@@ -1748,12 +1697,25 @@ extern "C" int enuma_camera_request(uint32_t selector, uint32_t a, uint32_t b)
             thread_deallocate(t);
             return 0;
         }
+        __atomic_store_n(&s_stream_owner, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_c5_running, 0u, __ATOMIC_RELEASE);
         return -1;
     }
-    case EnumaCameraStop:
+    case EnumaCameraStop: {
+        const uint32_t cur_owner = __atomic_load_n(&s_stream_owner, __ATOMIC_ACQUIRE);
+        if (a != 0u && cur_owner != 0u && a != cur_owner) {
+            return 1; /* reject stop from non-owner client */
+        }
         __atomic_store_n(&g_c5_stop_req, 1u, __ATOMIC_RELEASE);
+        for (unsigned w = 0u; w < 200u && __atomic_load_n(&g_c5_running, __ATOMIC_ACQUIRE) != 0u; ++w) {
+            IOSleep(10u);
+        }
+        if (__atomic_load_n(&g_c5_running, __ATOMIC_ACQUIRE) != 0u) {
+            return 1;
+        }
+        __atomic_store_n(&s_stream_owner, 0u, __ATOMIC_RELEASE);
         return 0;
+    }
     case EnumaCameraSetExposure:
         g_c5_ctl->manual_exposure = a;
         g_c5_ctl->manual_gain = b;

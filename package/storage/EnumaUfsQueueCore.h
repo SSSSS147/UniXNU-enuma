@@ -994,6 +994,55 @@ static inline bool enuma_ufs_wb_eligible(const struct enuma_ufs_wb_info *info)
     return true;
 }
 
+/* Shared-READ / exclusive-WRITE page range conflict predicate (RamBlock direct I/O). */
+static inline bool enuma_rb_range_conflicts(
+    uint64_t a_first, uint64_t a_last, bool a_write,
+    uint64_t b_first, uint64_t b_last, bool b_write)
+{
+    if (a_first > b_last || b_first > a_last) return false;
+    return (a_write || b_write);
+}
+
+/* Compute earliest absolute deadline across submitted async slots (0 if none). */
+static inline uint64_t enuma_ufs_async_earliest_deadline(const struct enuma_ufs_async_tracker *t)
+{
+    if (!t) return 0u;
+    uint32_t m = t->submitted_mask;
+    uint64_t earliest = 0u;
+    while (m) {
+        uint32_t s = 0u;
+        while (((m >> s) & 1u) == 0u) ++s;
+        m &= ~(1u << s);
+        if (t->slots[s].state == ENUMA_UFS_ASYNC_SUBMITTED && t->slots[s].deadline != 0u) {
+            if (earliest == 0u || t->slots[s].deadline < earliest) {
+                earliest = t->slots[s].deadline;
+            }
+        }
+    }
+    return earliest;
+}
+
+/* Should submitter wake the async worker thread when doorbell transitions 0 -> non-0? */
+static inline bool enuma_ufs_async_need_wake(uint32_t prev_submitted_mask)
+{
+    return prev_submitted_mask == 0u;
+}
+
+/* Compute WriteBooster 3-flag diag word: bits 0..2 = set OK, bits 4..6 = readback == 1. */
+static inline uint32_t enuma_ufs_wb_flag_diag(
+    bool set_en, bool set_fl, bool set_hib,
+    uint32_t rb_en, uint32_t rb_fl, uint32_t rb_hib)
+{
+    uint32_t d = 0u;
+    if (set_en)  d |= (1u << 0);
+    if (set_fl)  d |= (1u << 1);
+    if (set_hib) d |= (1u << 2);
+    if (rb_en)   d |= (1u << 4);
+    if (rb_fl)   d |= (1u << 5);
+    if (rb_hib)  d |= (1u << 6);
+    return d;
+}
+
 #ifdef __cplusplus
 }
 #endif

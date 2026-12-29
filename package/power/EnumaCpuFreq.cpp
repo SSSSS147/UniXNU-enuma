@@ -63,8 +63,14 @@ static void enuma_perfctl_wi_notify(perfcontrol_state_t /*unused*/,
     const bool overrun = enuma_wi_is_overrun(start_ns, (finish_ns != 0ULL) ? finish_ns : now_ns, deadline_ns);
     if (overrun && (cont_run || slot == 0 || slot == 3)) {
         const uint64_t until = now_ns + 200ULL * 1000000ULL;
-        __atomic_store_n(&enuma_wi_overrun_until_ns, until, __ATOMIC_RELEASE);
-        __atomic_store_n(&enuma_sched_touch_boost_until_ns, until, __ATOMIC_RELEASE);
+        uint64_t cur_ovr = __atomic_load_n(&enuma_wi_overrun_until_ns, __ATOMIC_RELAXED);
+        while (until > cur_ovr &&
+               !__atomic_compare_exchange_n(&enuma_wi_overrun_until_ns, &cur_ovr, until,
+                                            true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+        uint64_t cur_tb = __atomic_load_n(&enuma_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
+        while (until > cur_tb &&
+               !__atomic_compare_exchange_n(&enuma_sched_touch_boost_until_ns, &cur_tb, until,
+                                            true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
         __atomic_fetch_add(&enuma_wi_overruns, 1u, __ATOMIC_RELAXED);
         enuma_cpufreq_kick();
         if (&enuma_gpu_dcvs_kick)
@@ -111,6 +117,8 @@ extern "C" volatile uint64_t enuma_last_touch_ns;
 extern "C" volatile uint64_t enuma_last_frame_miss_ns __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_wifi_last_io_ns __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ufs_gate_diag[6] __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_io_reads __attribute__((weak_import));
+extern "C" volatile uint64_t native_ufs_async_reads __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_bl_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_venus_media_diag[14] __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -383,8 +391,10 @@ static void cpufreq_worker(void *, wait_result_t)
     uint32_t prev_gpu_calls = __atomic_load_n(&native_adreno_metal_diag.calls, __ATOMIC_RELAXED);
     uint32_t prev_flips = (&native_legacy_swapstat)
         ? __atomic_load_n(&native_legacy_swapstat[9], __ATOMIC_RELAXED) : 0u;
-    uint32_t prev_ufs_io = (&enuma_ufs_gate_diag)
-        ? __atomic_load_n(&enuma_ufs_gate_diag[3], __ATOMIC_RELAXED) : 0u;
+    uint64_t prev_ufs_reads = ((&native_data_io_reads)
+        ? __atomic_load_n(&native_data_io_reads, __ATOMIC_RELAXED) : 0ULL) +
+        ((&native_ufs_async_reads)
+        ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0ULL);
     uint64_t launch_boost_until_ns = 0ULL;
     uint64_t last_frame_ns = 0ULL;
     uint8_t gpu_win[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -465,13 +475,15 @@ static void cpufreq_worker(void *, wait_result_t)
         const bool miss_boost = wi_boost ||
                                 (thermal_boost_ok && ui_ready && (last_miss_ns != 0ULL) &&
                                 (now_ns <= last_miss_ns || (now_ns - last_miss_ns) <= frame_miss_boost_ns));
-        const uint32_t cur_ufs_io = (&enuma_ufs_gate_diag)
-            ? __atomic_load_n(&enuma_ufs_gate_diag[3], __ATOMIC_RELAXED) : 0u;
-        const uint32_t ufs_io_delta = cur_ufs_io - prev_ufs_io;
-        prev_ufs_io = cur_ufs_io;
+        const uint64_t cur_ufs_reads = ((&native_data_io_reads)
+            ? __atomic_load_n(&native_data_io_reads, __ATOMIC_RELAXED) : 0ULL) +
+            ((&native_ufs_async_reads)
+            ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0ULL);
+        const uint64_t ufs_read_delta = cur_ufs_reads - prev_ufs_reads;
+        prev_ufs_reads = cur_ufs_reads;
         const bool recent_touch_3s = (last_touch_ns != 0ULL) &&
                                      (now_ns <= last_touch_ns || (now_ns - last_touch_ns) <= 3000ULL * 1000000ULL);
-        if (thermal_boost_ok && ui_ready && recent_touch_3s && ufs_io_delta >= 2u) {
+        if (thermal_boost_ok && ui_ready && recent_touch_3s && ufs_read_delta >= 4ULL) {
             launch_boost_until_ns = now_ns + 1500ULL * 1000000ULL;
         }
         const bool launch_boost = thermal_boost_ok && ui_ready && (now_ns < launch_boost_until_ns);
@@ -634,86 +646,75 @@ static void cpufreq_worker(void *, wait_result_t)
             want2 = apply_pct_floor(want2, doms[EPSS_DOM_PRIME].rows,  92u);
         }
 
-        // Apply closed-loop TSENS thermal ceiling per cluster (if active).
-        if (__atomic_load_n(&enuma_thermal_state.active, __ATOMIC_RELAXED) != 0u) {
-            auto clamp_khz = [](const struct epss_domain &dom, uint32_t want, uint32_t cap_khz) -> uint32_t {
-                if (cap_khz == 0u || dom.rows == 0u)
-                    return want;
-                uint32_t max_row = 0u;
-                for (uint32_t r = 0u; r < dom.rows; ++r) {
-                    if (dom.freq_khz[r] <= cap_khz)
-                        max_row = r;
-                }
-                return (want > max_row) ? max_row : want;
-            };
-            want0 = clamp_khz(doms[EPSS_DOM_SILVER], want0,
-                              __atomic_load_n(&enuma_thermal_state.cpu_max_khz[0], __ATOMIC_ACQUIRE));
-            want1 = clamp_khz(doms[EPSS_DOM_GOLD],   want1,
-                              __atomic_load_n(&enuma_thermal_state.cpu_max_khz[1], __ATOMIC_ACQUIRE));
-            want2 = clamp_khz(doms[EPSS_DOM_PRIME],  want2,
-                              __atomic_load_n(&enuma_thermal_state.cpu_max_khz[2], __ATOMIC_ACQUIRE));
-        }
-
-        // Apply software BCL low-voltage / low-SOC ceiling per cluster (if active).
-        if (__atomic_load_n(&enuma_bcl_state.active, __ATOMIC_RELAXED) != 0u) {
-            auto clamp_bcl = [](const struct epss_domain &dom, uint32_t want, uint32_t cap_khz) -> uint32_t {
-                if (cap_khz == 0u || dom.rows == 0u)
-                    return want;
-                uint32_t max_row = 0u;
-                for (uint32_t r = 0u; r < dom.rows; ++r) {
-                    if (dom.freq_khz[r] <= cap_khz)
-                        max_row = r;
-                }
-                return (want > max_row) ? max_row : want;
-            };
-            want0 = clamp_bcl(doms[EPSS_DOM_SILVER], want0,
-                              __atomic_load_n(&enuma_bcl_state.cpu_max_khz[0], __ATOMIC_ACQUIRE));
-            want1 = clamp_bcl(doms[EPSS_DOM_GOLD],   want1,
-                              __atomic_load_n(&enuma_bcl_state.cpu_max_khz[1], __ATOMIC_ACQUIRE));
-            want2 = clamp_bcl(doms[EPSS_DOM_PRIME],  want2,
-                              __atomic_load_n(&enuma_bcl_state.cpu_max_khz[2], __ATOMIC_ACQUIRE));
-        }
-
         uint32_t max_util_pm = 0u;
         for (unsigned int c = 0u; c < ncpu; ++c) {
             if (cpu_util_pm[c] > max_util_pm) max_util_pm = cpu_util_pm[c];
         }
+        uint32_t out_s = want0, out_g = want1, out_p = want2;
+        uint32_t out_l3 = 0u;
+        bool use_direct_l3 = false;
         if (screen_off && max_util_pm < 300u) {
             // Screen-off deep standby: drop all clusters + L3 immediately to OPP 0 and slow poll.
-            epss_apply_damped(&doms[EPSS_DOM_SILVER], EPSS_DOM_SILVER, 0u);
-            epss_apply_damped(&doms[EPSS_DOM_GOLD],   EPSS_DOM_GOLD,   0u);
-            epss_apply_damped(&doms[EPSS_DOM_PRIME],  EPSS_DOM_PRIME,  0u);
-            if (doms[EPSS_DOM_L3].base && doms[EPSS_DOM_L3].rows > 0u) {
-                epss_set_perf_idx(&doms[EPSS_DOM_L3], EPSS_DOM_L3, 0u);
-            }
+            out_s = 0u;
+            out_g = 0u;
+            out_p = 0u;
+            out_l3 = 0u;
+            use_direct_l3 = true;
         } else if (bright_idle_drop && max_util_pm < 200u) {
             // Bright-screen idle drop (no touch/continuous-frame >2500ms): keep responsive floor
             // while armcpu-psci-idle=1 handles true deep power gating.
-            uint32_t idle_s = apply_pct_floor(0u, doms[EPSS_DOM_SILVER].rows, 35u);
-            uint32_t idle_g = apply_pct_floor(0u, doms[EPSS_DOM_GOLD].rows,   30u);
-            uint32_t idle_p = apply_pct_floor(0u, doms[EPSS_DOM_PRIME].rows,  30u);
-            epss_apply_damped(&doms[EPSS_DOM_SILVER], EPSS_DOM_SILVER, idle_s);
-            epss_apply_damped(&doms[EPSS_DOM_GOLD],   EPSS_DOM_GOLD,   idle_g);
-            epss_apply_damped(&doms[EPSS_DOM_PRIME],  EPSS_DOM_PRIME,  idle_p);
-            if (doms[EPSS_DOM_L3].base && doms[EPSS_DOM_L3].rows > 0u) {
-                uint32_t idle_l3 = apply_pct_floor(0u, doms[EPSS_DOM_L3].rows, 35u);
-                epss_apply_damped(&doms[EPSS_DOM_L3], EPSS_DOM_L3, idle_l3);
-            }
-        } else {
-            if (venus_playing) {
-                // During steady hardware video playback (no touch/launch boost), relax OPP caps.
-                uint32_t cap_s = apply_pct_floor(0u, doms[EPSS_DOM_SILVER].rows, 50u);
-                uint32_t cap_g = apply_pct_floor(0u, doms[EPSS_DOM_GOLD].rows,   35u);
-                uint32_t cap_p = apply_pct_floor(0u, doms[EPSS_DOM_PRIME].rows,  15u);
-                if (want0 > cap_s) want0 = cap_s;
-                if (want1 > cap_g) want1 = cap_g;
-                if (want2 > cap_p) want2 = cap_p;
-            }
-            epss_apply_damped(&doms[EPSS_DOM_SILVER], EPSS_DOM_SILVER, want0);
-            epss_apply_damped(&doms[EPSS_DOM_GOLD],   EPSS_DOM_GOLD,   want1);
-            epss_apply_damped(&doms[EPSS_DOM_PRIME],  EPSS_DOM_PRIME,  want2);
+            out_s = apply_pct_floor(0u, doms[EPSS_DOM_SILVER].rows, 35u);
+            out_g = apply_pct_floor(0u, doms[EPSS_DOM_GOLD].rows,   30u);
+            out_p = apply_pct_floor(0u, doms[EPSS_DOM_PRIME].rows,  30u);
+            out_l3 = apply_pct_floor(0u, doms[EPSS_DOM_L3].rows,    35u);
+        } else if (venus_playing) {
+            // During steady hardware video playback (no touch/launch boost), relax OPP caps.
+            uint32_t cap_s = apply_pct_floor(0u, doms[EPSS_DOM_SILVER].rows, 50u);
+            uint32_t cap_g = apply_pct_floor(0u, doms[EPSS_DOM_GOLD].rows,   35u);
+            uint32_t cap_p = apply_pct_floor(0u, doms[EPSS_DOM_PRIME].rows,  15u);
+            if (out_s > cap_s) out_s = cap_s;
+            if (out_g > cap_g) out_g = cap_g;
+            if (out_p > cap_p) out_p = cap_p;
+        }
 
-            if (doms[EPSS_DOM_L3].base && doms[EPSS_DOM_L3].rows > 0u) {
+        // Single exit clamp: ALWAYS enforce TSENS thermal & BCL ceilings across ALL branches!
+        auto clamp_khz_exit = [](const struct epss_domain &dom, uint32_t want, uint32_t cap_khz) -> uint32_t {
+            if (cap_khz == 0u || dom.rows == 0u)
+                return want;
+            uint32_t max_row = 0u;
+            for (uint32_t r = 0u; r < dom.rows; ++r) {
+                if (dom.freq_khz[r] <= cap_khz)
+                    max_row = r;
+            }
+            return (want > max_row) ? max_row : want;
+        };
+        if (__atomic_load_n(&enuma_thermal_state.active, __ATOMIC_RELAXED) != 0u) {
+            out_s = clamp_khz_exit(doms[EPSS_DOM_SILVER], out_s,
+                                   __atomic_load_n(&enuma_thermal_state.cpu_max_khz[0], __ATOMIC_ACQUIRE));
+            out_g = clamp_khz_exit(doms[EPSS_DOM_GOLD],   out_g,
+                                   __atomic_load_n(&enuma_thermal_state.cpu_max_khz[1], __ATOMIC_ACQUIRE));
+            out_p = clamp_khz_exit(doms[EPSS_DOM_PRIME],  out_p,
+                                   __atomic_load_n(&enuma_thermal_state.cpu_max_khz[2], __ATOMIC_ACQUIRE));
+        }
+        if (__atomic_load_n(&enuma_bcl_state.active, __ATOMIC_RELAXED) != 0u) {
+            out_s = clamp_khz_exit(doms[EPSS_DOM_SILVER], out_s,
+                                   __atomic_load_n(&enuma_bcl_state.cpu_max_khz[0], __ATOMIC_ACQUIRE));
+            out_g = clamp_khz_exit(doms[EPSS_DOM_GOLD],   out_g,
+                                   __atomic_load_n(&enuma_bcl_state.cpu_max_khz[1], __ATOMIC_ACQUIRE));
+            out_p = clamp_khz_exit(doms[EPSS_DOM_PRIME],  out_p,
+                                   __atomic_load_n(&enuma_bcl_state.cpu_max_khz[2], __ATOMIC_ACQUIRE));
+        }
+
+        epss_apply_damped(&doms[EPSS_DOM_SILVER], EPSS_DOM_SILVER, out_s);
+        epss_apply_damped(&doms[EPSS_DOM_GOLD],   EPSS_DOM_GOLD,   out_g);
+        epss_apply_damped(&doms[EPSS_DOM_PRIME],  EPSS_DOM_PRIME,  out_p);
+
+        if (doms[EPSS_DOM_L3].base && doms[EPSS_DOM_L3].rows > 0u) {
+            if (use_direct_l3) {
+                epss_set_perf_idx(&doms[EPSS_DOM_L3], EPSS_DOM_L3, out_l3);
+            } else if (bright_idle_drop && max_util_pm < 200u) {
+                epss_apply_damped(&doms[EPSS_DOM_L3], EPSS_DOM_L3, out_l3);
+            } else {
                 uint32_t max_norm = 0u;
                 for (uint32_t c = EPSS_DOM_SILVER; c <= EPSS_DOM_PRIME; ++c) {
                     if (doms[c].rows > 1u) {

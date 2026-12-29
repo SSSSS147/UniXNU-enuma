@@ -72,6 +72,17 @@ def apply_series(stage_tree, output):
                      f"--include={REL}", str(patch)],
                     cwd=stage_tree, env=git_env, check=True,
                 )
+            else:
+                rev = subprocess.run(
+                    ["git", "apply", "--reverse", "--check", "--ignore-whitespace",
+                     f"--include={REL}", str(patch)],
+                    cwd=stage_tree, env=git_env,
+                    capture_output=True, text=True,
+                )
+                if rev.returncode != 0:
+                    raise RuntimeError(
+                        f"sched-prim patch failed to apply cleanly: {patch.name}: {proc.stderr.strip()}"
+                    )
 
 
 def stage(text):

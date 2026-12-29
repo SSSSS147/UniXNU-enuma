@@ -84,7 +84,7 @@ static struct sdx55_probe_summary g_probe_sum = {};
 static struct sdx55_qrtr_server g_loc_srv = {};
 static uint16_t g_loc_txn = 1u;
 static volatile uint32_t g_bb_qrtr_active = 0u;
-static volatile int g_loc_pending_req = 0;  /* 1=acquire, -1=release, 0=none */
+static volatile uint32_t g_loc_pending_req_mask = 0u; /* bit0=acquire, bit1=release */
 static volatile int g_loc_pending_disp = -1; /* 0=off, 1=on, -1=none */
 static struct sdx55_dma_buf g_rmtfs_shared = {};
 static uint8_t *g_rmtfs_ram_parts[SDX55_RMTFS_PART_COUNT] = {};
@@ -368,9 +368,16 @@ static int bb_smmu_cb7_init(uint32_t cb)
     __asm__ volatile("dsb sy" ::: "memory");
     cb_wr32(0x7F0u, 0u);         // CB_TLBSYNC
     __asm__ volatile("dsb sy" ::: "memory");
+    bool tlbi_ok = false;
     for (unsigned i = 0; i < 10000u; ++i) {
-        if ((cb_rd32(0x7F4u) & 1u) == 0u) break;
+        if ((cb_rd32(0x7F4u) & 1u) == 0u) {
+            tlbi_ok = true;
+            break;
+        }
         IODelay(1u);
+    }
+    if (!tlbi_ok) {
+        return SM8250_PCIE2_ERR_TIMEOUT;
     }
     cb_wr32(0x00u, 0x1167u);     // SCTLR: M=1, TRE=1, AFE=1, CFRE=1, HUPCF=1, ASIDPNE=1
     __asm__ volatile("dsb sy" ::: "memory");
@@ -996,7 +1003,8 @@ static void baseband_worker(void *, wait_result_t)
         const uint32_t id_bits = exids ? 0xFFFFu : 0x7FFFu;
         bool rc_ok = false;
         bool ep_ok = false;
-        uint32_t found_cb = SM8250_PCIE2_SMMU_CB_DEFAULT;
+        uint32_t rc_cb = 0xFFFFu;
+        uint32_t ep_cb = 0xFFFFu;
         for (uint32_t i = 0; i < num_smr; ++i) {
             const uint32_t smr = g_win.smmu[(0x800u + i * 4u) / 4u];
             const uint32_t s2cr = g_win.smmu[(0xC00u + i * 4u) / 4u];
@@ -1009,22 +1017,38 @@ static void baseband_worker(void *, wait_result_t)
             if (match_rc || match_ep) {
                 const uint32_t type = (s2cr >> 16) & 3u;
                 const uint32_t cb = s2cr & 0xFFu;
-                bool pass = false;
                 if (type == 0u && cb_base + cb * pg + 4u <= 0x00100000u) {
                     const uint32_t sctlr = g_win.smmu[(cb_base + cb * pg) / 4u];
                     if ((sctlr & 1u) == 0u) {
-                        pass = true;
-                        found_cb = cb;
+                        if (match_rc) { rc_ok = true; rc_cb = cb; }
+                        if (match_ep) { ep_ok = true; ep_cb = cb; }
                     }
-                }
-                if (pass) {
-                    if (match_rc) rc_ok = true;
-                    if (match_ep) ep_ok = true;
                 }
             }
         }
-        if (rc_ok && ep_ok) {
-            rc = bb_smmu_cb7_init(found_cb);
+        bool exclusive_cb = (rc_ok && ep_ok && rc_cb == ep_cb);
+        if (exclusive_cb) {
+            for (uint32_t i = 0; i < num_smr; ++i) {
+                const uint32_t smr = g_win.smmu[(0x800u + i * 4u) / 4u];
+                const uint32_t s2cr = g_win.smmu[(0xC00u + i * 4u) / 4u];
+                const bool valid = exids ? ((s2cr & (1u << 10)) != 0u) : ((smr & (1u << 31)) != 0u);
+                if (!valid) continue;
+                const uint32_t type = (s2cr >> 16) & 3u;
+                const uint32_t cb = s2cr & 0xFFu;
+                if (type == 0u && cb == rc_cb) {
+                    const uint32_t id = smr & id_bits;
+                    const uint32_t mask = (smr >> 16) & id_bits;
+                    const bool match_rc = ((id & ~mask) == (SM8250_PCIE2_SMMU_SID_RC & ~mask));
+                    const bool match_ep = ((id & ~mask) == (SM8250_PCIE2_SMMU_SID_EP & ~mask));
+                    if (!match_rc && !match_ep) {
+                        exclusive_cb = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (exclusive_cb) {
+            rc = bb_smmu_cb7_init(rc_cb);
         }
     }
     enuma_baseband_diag[1] = static_cast<uint32_t>(rc);
@@ -1241,6 +1265,7 @@ static void baseband_worker(void *, wait_result_t)
     bb_qrtr_send_lookups();
     bool probed_qmi = false;
     uint64_t last_tick_ms = bb_loc_now_ms();
+    uint32_t idle_streak = 0u;
     for (;;) {
         bool did_work = false;
         const uint64_t now_ms = bb_loc_now_ms();
@@ -1249,11 +1274,12 @@ static void baseband_worker(void *, wait_result_t)
             bb_loc_exec_action(sdx55_loc_fsm_set_display(&g_loc_fsm, pending_disp, now_ms));
             did_work = true;
         }
-        const int pending_req = __atomic_exchange_n(&g_loc_pending_req, 0, __ATOMIC_ACQ_REL);
-        if (pending_req > 0) {
+        const uint32_t pending_mask = __atomic_exchange_n(&g_loc_pending_req_mask, 0u, __ATOMIC_ACQ_REL);
+        if ((pending_mask & 1u) != 0u) {
             bb_loc_exec_action(sdx55_loc_fsm_acquire(&g_loc_fsm, now_ms));
             did_work = true;
-        } else if (pending_req < 0) {
+        }
+        if ((pending_mask & 2u) != 0u) {
             bb_loc_exec_action(sdx55_loc_fsm_release(&g_loc_fsm, now_ms));
             did_work = true;
         }
@@ -1347,13 +1373,14 @@ static void baseband_worker(void *, wait_result_t)
                     if (qtype == SDX55_QMI_TYPE_RESP && pkt.payload_len >= 7u) {
                         uint16_t msg_id = static_cast<uint16_t>(pkt.payload[3] | (pkt.payload[4] << 8));
                         uint16_t qmi_err = 0u;
-                        (void)sdx55_loc_parse_result_tlv(pkt.payload, pkt.payload_len, &qmi_err);
-                        if (msg_id == SDX55_LOC_MSG_REG_EVENTS) {
-                            bb_loc_exec_action(sdx55_loc_fsm_on_reg_resp(&g_loc_fsm, qmi_err, now_ms));
-                        } else if (msg_id == SDX55_LOC_MSG_SET_OP_MODE) {
-                            bb_loc_exec_action(sdx55_loc_fsm_on_op_mode_resp(&g_loc_fsm, qmi_err, now_ms));
-                        } else if (msg_id == SDX55_LOC_MSG_INJECT_UTC_TIME) {
-                            bb_loc_exec_action(sdx55_loc_fsm_on_inj_time_resp(&g_loc_fsm, now_ms));
+                        if (sdx55_loc_parse_result_tlv(pkt.payload, pkt.payload_len, &qmi_err) == SDX55_LOC_OK) {
+                            if (msg_id == SDX55_LOC_MSG_REG_EVENTS) {
+                                bb_loc_exec_action(sdx55_loc_fsm_on_reg_resp(&g_loc_fsm, qmi_err, now_ms));
+                            } else if (msg_id == SDX55_LOC_MSG_SET_OP_MODE) {
+                                bb_loc_exec_action(sdx55_loc_fsm_on_op_mode_resp(&g_loc_fsm, qmi_err, now_ms));
+                            } else if (msg_id == SDX55_LOC_MSG_INJECT_UTC_TIME) {
+                                bb_loc_exec_action(sdx55_loc_fsm_on_inj_time_resp(&g_loc_fsm, now_ms));
+                            }
                         }
                     } else if (qtype == SDX55_QMI_TYPE_IND) {
                         if (sdx55_loc_decode_position_ind(pkt.payload, pkt.payload_len, &g_loc_fsm.fix) == SDX55_LOC_OK) {
@@ -1373,7 +1400,11 @@ static void baseband_worker(void *, wait_result_t)
         enuma_baseband_diag[6] = static_cast<uint32_t>(g_mhi.mhi_state);
 
         if (!did_work) {
-            IOSleep(10u);
+            if (idle_streak < 200u) ++idle_streak;
+            const uint32_t sleep_ms = (idle_streak >= 100u) ? 100u : ((idle_streak >= 20u) ? 50u : 10u);
+            IOSleep(sleep_ms);
+        } else {
+            idle_streak = 0u;
         }
     }
 }
@@ -1402,7 +1433,7 @@ extern "C" void enuma_gnss_set_display(int on)
 extern "C" int enuma_gnss_self_test(int acquire)
 {
     if (__atomic_load_n(&g_bb_qrtr_active, __ATOMIC_ACQUIRE) == 0u) return -1;
-    __atomic_store_n(&g_loc_pending_req, acquire ? 1 : -1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&g_loc_pending_req_mask, acquire ? 1u : 2u, __ATOMIC_RELEASE);
     return 0;
 }
 

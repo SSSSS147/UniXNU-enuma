@@ -1894,10 +1894,12 @@ void gpu_stage1_thread(void *, wait_result_t) {
                             if (ml_get_interrupts_enabled() && !ml_at_interrupt_context() &&
                                 get_preemption_level() == 0) {
                                 __atomic_store_n(&g_gpu_dcvs_sleeping, 1u, __ATOMIC_SEQ_CST);
-                                if (__atomic_load_n(&g_gpu_dcvs_kick_seq, __ATOMIC_SEQ_CST) == seen_kick) {
-                                    assert_wait_timeout(
-                                        reinterpret_cast<event_t>(const_cast<uint32_t *>(&g_gpu_dcvs_event)),
-                                        THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
+                                assert_wait_timeout(
+                                    reinterpret_cast<event_t>(const_cast<uint32_t *>(&g_gpu_dcvs_event)),
+                                    THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
+                                if (__atomic_load_n(&g_gpu_dcvs_kick_seq, __ATOMIC_SEQ_CST) != seen_kick) {
+                                    clear_wait(current_thread(), THREAD_AWAKENED);
+                                } else {
                                     thread_block(THREAD_CONTINUE_NULL);
                                 }
                                 __atomic_store_n(&g_gpu_dcvs_sleeping, 0u, __ATOMIC_RELEASE);
@@ -1967,8 +1969,8 @@ void gpu_stage1_thread(void *, wait_result_t) {
                                     __atomic_load_n(&enuma_gpu_disp_wait_ns, __ATOMIC_ACQUIRE);
                                 const bool disp_wait_boost =
                                     gpu_thermal_boost_ok && (disp_wait_until_ns != 0ULL) && (cur_ns < disp_wait_until_ns);
-                                if (boot_boost_active || touch_boost_active || miss_boost_active || disp_wait_boost ||
-                                    flip_active || busy_permille >= 50u || inflight > 0u) {
+                                if (boot_boost_active || miss_boost_active || disp_wait_boost ||
+                                    busy_permille >= 50u || inflight > 0u || flip_active) {
                                     last_active_ns = cur_ns;
                                 }
                                 const bool active_window =

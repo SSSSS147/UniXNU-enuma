@@ -25,13 +25,13 @@ static const float enuma_volume_db_steps[17] = {
     -4.2f, -3.4f, -2.7f, -2.0f, -1.5f, -1.0f, -0.5f, 0.0f
 };
 
-/* Precomputed 10^(enuma_volume_db_steps[i] / 20) for freestanding HAL software gain (no libm). */
+/* Precomputed 10^(enuma_volume_db_steps[i] / 20) matching enuma_volume_db_steps exactly (no libm). */
 static const float enuma_volume_gain_steps[17] = {
     0.0f,
-    0.0100000f, 0.0177828f, 0.0298538f, 0.0473151f,
-    0.0749894f, 0.1122018f, 0.1584893f, 0.2238721f,
-    0.2985383f, 0.3758374f, 0.4731513f, 0.5623413f,
-    0.6683439f, 0.7943282f, 0.8912509f, 1.0f
+    0.0562341f, 0.1000000f, 0.1678804f, 0.2511886f,
+    0.3349654f, 0.4216965f, 0.5011872f, 0.5623413f,
+    0.6165950f, 0.6760830f, 0.7328245f, 0.7943282f,
+    0.8413951f, 0.8912509f, 0.9440609f, 1.0f
 };
 
 static inline int enuma_f32_isfinite(float x)

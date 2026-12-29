@@ -105,9 +105,12 @@ static void test_tsens_failsafe(void)
     /* Any valid channel clears fail-safe immediately */
     assert(enuma_thermal_apply_failsafe(&fs, 0x1u, 0u, 1u) == 1u);
     assert(fs.active == 0u && fs.invalid_ticks == 0u);
-    /* Single transient drop after recovery doesn't trip */
+    /* Single transient drop after recovery doesn't trip failsafe, and must NOT cool below prev level */
     assert(enuma_thermal_apply_failsafe(&fs, 0u, 0u, 0u) == 0u);
     assert(fs.active == 0u);
+    /* Verify invalid mask with active high level never drops below current level */
+    assert(enuma_thermal_apply_failsafe(&fs, 0u, 0u, 5u) == 5u);
+    assert(fs.active == 1u);
     printf("PASS: test_tsens_failsafe\n");
 }
 

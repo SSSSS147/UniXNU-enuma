@@ -592,6 +592,13 @@ int sm8250_pcie2_mdm_power_on(struct sm8250_pcie2_modem *pcie, unsigned status_p
     if (status_poll_limit == 0u) status_poll_limit = 3000u; // >= 3s
 
     if (pcie->ops->gpio_set) {
+        (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_PCIE2_GPIO_PERST, 0);
+        // Warm-reboot guard: if modem already reports status high, hold a clean 20ms reset pulse.
+        if (pcie->ops->gpio_get &&
+            pcie->ops->gpio_get(pcie->ops->ctx, SM8250_MDM_GPIO_MDM2AP_STATUS) != 0) {
+            (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_STATUS, 0);
+            delay_us(pcie, 20000u);
+        }
         (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_ERRFATAL, 0);
         (void)pcie->ops->gpio_set(pcie->ops->ctx, SM8250_MDM_GPIO_AP2MDM_STATUS, 1);
     }

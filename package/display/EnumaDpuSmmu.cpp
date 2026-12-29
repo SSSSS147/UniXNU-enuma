@@ -145,7 +145,7 @@ static void cleanRange(const void *addr, size_t len)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-static void tlbiSync()
+static bool tlbiSync()
 {
     wr32(g_dpu.cbOff + 0x618u, 0u); // CB_TLBIALL
     __asm__ volatile("dsb sy" ::: "memory");
@@ -153,9 +153,10 @@ static void tlbiSync()
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned i = 0; i < 10000u; ++i) {
         if ((rd32(g_dpu.cbOff + 0x7F4u) & 1u) == 0u) // CB_TLBSTATUS.SACTIVE
-            break;
+            return true;
         IODelay(1u);
     }
+    return false;
 }
 
 } // namespace
@@ -293,7 +294,10 @@ extern "C" void enuma_dpu_smmu_init(void)
     wr32(cbOff + 0x3Cu, 0u);                        // MAIR1
     wr32(cbOff + 0x58u, 0xFFFFFFFFu);               // Clear stale FSR
     __asm__ volatile("dsb sy" ::: "memory");
-    tlbiSync();
+    if (!tlbiSync()) {
+        native_ufs_dpu_state = 0x1Fu;
+        return;
+    }
 
     // Enable Stage-1 matching ArmSmmu4KContext.c (M=1, TRE=1, AFE=1, CFRE=1, HUPCF=1, ASIDPNE=1 -> 0x1167).
     wr32(cbOff + 0x00u, 0x1167u);
@@ -335,7 +339,9 @@ extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, uns
     s_slot_prev_pages[slot] = count;
 
     cleanRange(l3Slot, dirty_pages * sizeof(uint64_t));
-    tlbiSync();
+    if (!tlbiSync()) {
+        return 0u;
+    }
 
     __atomic_store_n(&g_last_slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_count, count, __ATOMIC_RELAXED);

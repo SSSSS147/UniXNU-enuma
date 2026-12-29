@@ -2028,8 +2028,7 @@ static void handle_snap_cmd(UsbCdcContext *c, const char *args)
             ? enuma_dpu_get_linear_flip_seq() : 0u;
         const uint32_t hits1 = (&enuma_dpu_get_snap_dpuq_hits != nullptr)
             ? enuma_dpu_get_snap_dpuq_hits() : 0u;
-        enuma_dpu_set_snap_linear_hold(false);
-        linear_hold_taken = false;
+        // Keep linear_hold_taken=true until SnapLinearGuard exits AFTER pixel copy completes!
         snprintf(g_last_snap_dbg, sizeof(g_last_snap_dbg),
                  "SNAP_DBG ubwc=%u seq=%u->%u dpuq_hits=%u->%u lin_cnt=%u w=%u h=%u stride=%u",
                  ubwc_active, seq0, seq1, hits0, hits1, lin_cnt, w, h, stride);
@@ -4059,7 +4058,9 @@ static void usb_cdc_worker(void *, wait_result_t)
         enuma_usb_diag[5] = g_ctx.dev.rx_bytes;
 
         __atomic_fetch_add(&enuma_usb_cdc_hb, 1u, __ATOMIC_RELAXED);
-        IOSleep(2u);
+        const uint32_t poll_ms = (g_vbus_applied == 0u) ? 50u
+            : ((g_ctx.dev.configuration && g_ctx.dev.dtr) ? 2u : 20u);
+        IOSleep(poll_ms);
     }
 }
 

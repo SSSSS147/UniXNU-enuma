@@ -41,6 +41,8 @@ OSDefineMetaClassAndStructors(EnumaCamera, IOService)
 class EnumaCameraUserClient : public IOUserClient {
     OSDeclareDefaultStructors(EnumaCameraUserClient)
     bool m_startedStream = false;
+    uint32_t m_ownerToken = 0u;
+    static volatile uint32_t s_nextToken;
 public:
     bool start(IOService *provider) override
     {
@@ -48,6 +50,7 @@ public:
             return false;
         }
         m_startedStream = false;
+        m_ownerToken = __atomic_add_fetch(&s_nextToken, 1u, __ATOMIC_RELAXED);
         bump_ops(0u);
         return true;
     }
@@ -56,7 +59,7 @@ public:
     {
         if (m_startedStream) {
             m_startedStream = false;
-            (void)enuma_camera_request(EnumaCameraStop, 0u, 0u);
+            (void)enuma_camera_request(EnumaCameraStop, m_ownerToken, 0u);
         }
         bump_ops(24u);
         terminate();
@@ -85,22 +88,34 @@ public:
             return kIOReturnBadArgument;
         }
         uint32_t a = 0u, b = 0u;
-        if (selector == EnumaCameraSetExposure || selector == EnumaCameraReport) {
+        if (selector == EnumaCameraStart) {
+            if (args->scalarInputCount > 1u) {
+                return kIOReturnBadArgument;
+            }
+            a = (args->scalarInputCount == 1u) ? static_cast<uint32_t>(args->scalarInput[0]) : 0u;
+            b = m_ownerToken;
+            if (a > 1u) {
+                return kIOReturnBadArgument;
+            }
+            bump_ops(8u);
+        } else if (selector == EnumaCameraStop) {
+            if (args->scalarInputCount != 0u) {
+                return kIOReturnBadArgument;
+            }
+            a = m_ownerToken;
+        } else if (selector == EnumaCameraSetExposure || selector == EnumaCameraReport) {
             if (args->scalarInputCount != 2u) {
                 return kIOReturnBadArgument;
             }
             a = static_cast<uint32_t>(args->scalarInput[0]);
             b = static_cast<uint32_t>(args->scalarInput[1]);
-        } else if (selector > EnumaCameraReport || args->scalarInputCount != 0u) {
+        } else {
             return kIOReturnBadArgument;
-        }
-        if (selector == EnumaCameraStart) {
-            bump_ops(8u);
         }
         const int rc = enuma_camera_request(selector, a, b);
         if (selector == EnumaCameraStart && rc == 0) {
             m_startedStream = true;
-        } else if (selector == EnumaCameraStop) {
+        } else if (selector == EnumaCameraStop && rc == 0) {
             m_startedStream = false;
         }
         if (rc == 0) return kIOReturnSuccess;
@@ -108,6 +123,7 @@ public:
         return kIOReturnNotReady;
     }
 };
+volatile uint32_t EnumaCameraUserClient::s_nextToken = 0u;
 OSDefineMetaClassAndStructors(EnumaCameraUserClient, IOUserClient)
 
 extern "C" void enuma_camera_service_start(void)

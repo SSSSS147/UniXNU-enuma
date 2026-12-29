@@ -1906,9 +1906,11 @@ int EnumaAudioDriver::applyVolumeDbQ8(int16_t db_q8)
         IOLockUnlock(m_lock);
         return CS35L41_OK;
     }
-    m_volumeDbQ8 = db_q8;
     int rc = cs35l41_array_set_volume_db_q8(m_amps, db_q8);
-    enuma_audio_diag[6] = static_cast<uint32_t>(static_cast<int32_t>(m_volumeDbQ8));
+    if (rc == CS35L41_OK) {
+        m_volumeDbQ8 = db_q8;
+        enuma_audio_diag[6] = static_cast<uint32_t>(static_cast<int32_t>(m_volumeDbQ8));
+    }
     publishAudioProperties();
     IOLockUnlock(m_lock);
     return rc;
@@ -2319,12 +2321,6 @@ void EnumaAudioDriver::submitStereoPcm(const int16_t *stereo_in, uint32_t frames
                     }
                 }
                 memcpy(dst, m_tdm8Scratch, byteLen);
-            }
-            if (&enuma_last_touch_ns) {
-                uint64_t ticks = 0ULL, now_ns = 0ULL;
-                clock_get_uptime(&ticks);
-                absolutetime_to_nanoseconds(ticks, &now_ns);
-                __atomic_store_n(&enuma_last_touch_ns, now_ns, __ATOMIC_RELEASE);
             }
             clean_dcache_range(dst, byteLen);
             int rc = sm8250_lpass_audio_submit_pcm(&m_lpass,
@@ -2912,13 +2908,20 @@ void EnumaAudioDriver::runInputLoop()
     }
 
 done:
+    bool txSafeToFree = true;
     if (txStarted || txMapped) {
+        int stopRc = LPASS_OK;
+        int unmapRc = LPASS_OK;
         IOLockLock(m_lock);
-        if (txStarted) (void)sm8250_lpass_audio_stop_tx_capture(&m_lpass);
-        if (txMapped)  (void)sm8250_lpass_audio_unmap_tx_buffer(&m_lpass);
+        if (txStarted) stopRc = sm8250_lpass_audio_stop_tx_capture(&m_lpass);
+        if (txMapped)  unmapRc = sm8250_lpass_audio_unmap_tx_buffer(&m_lpass);
         IOLockUnlock(m_lock);
+        if ((txStarted && stopRc != LPASS_OK) || (txMapped && unmapRc != LPASS_OK)) {
+            txSafeToFree = false;
+            IOLog("enuma audio: TX DMA quarantined (stopRc=%d unmapRc=%d)\n", stopRc, unmapRc);
+        }
     }
-    if (txBuf) {
+    if (txBuf && txSafeToFree) {
         txBuf->complete(kIODirectionInOut);
         OSSafeReleaseNULL(txBuf);
     }

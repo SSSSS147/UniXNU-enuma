@@ -84,13 +84,13 @@
     },
     {
       "path": "package/gpu/EnumaGpuStage1.cpp",
-      "sha256": "d9391991aa60c451b6d233810e801a3129fac1f78dacd64e11369ecae6a2232b",
-      "bytes": 118667
+      "sha256": "467dd5be613404e1eb5a27261c286ff3ea34c5216a7a359a081d33d5eb9fcc00",
+      "bytes": 118757
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "07dc40fc8d4f9c7db9ca0ca1fc60063af4c549cf3c4d1d9129f31adaaaaa6049",
-      "bytes": 193442
+      "sha256": "74927861746d0dc0a900d07ed102d446f4179e348d4bfeaa498edd1d4c7a46af",
+      "bytes": 196618
     },
     {
       "path": "package/usb/EnumaLastHangCore.h",
@@ -382,7 +382,7 @@
         },
         {
           "path": "profiles/enuma/store-ufs.py",
-          "sha256": "1b95970c2b85f5f6edc6cb0d2c9d1fb345ea55492698e42968b383f86b8d9747",
+          "sha256": "7b8517a8acf8b6d9960ab3e8116109b6ae455e219126b1af10df5c88dd2db170",
           "kind": "source"
         },
         {
@@ -487,7 +487,7 @@
         },
         {
           "path": "profiles/enuma/store-ramblock.py",
-          "sha256": "d959f3e1e1b39298be76cb5e131b6aae03d0fcbbeee6c5ac503cc9629ce93654",
+          "sha256": "cb35bc1b3d68f8e44308d2c7e84b489c5155120b9e0e1c4192eaf8656cd08954",
           "kind": "source"
         },
         {
@@ -4883,7 +4883,7 @@
         {
           "path": "package/power/EnumaCpuFreq.cpp",
           "kind": "source",
-          "sha256": "df1a80cc16a49062a44c1f0e1891e5094521687c71985156554dbca3eec5e357"
+          "sha256": "ffb555a89a01ca26b20fbc80f2ee80d9b98e4796e62d1e960796b72eae06f06d"
         },
         {
           "path": "package/usb/Sm8250Dwc3.h",
@@ -4945,7 +4945,7 @@
         {
           "path": "package/audio/EnumaAudioDriver.cpp",
           "kind": "source",
-          "sha256": "93e4559030c4a6b785ec553935d34d15773cfcd3b933cfa2cff4f6443a21e96c"
+          "sha256": "d862e175f8604897eab8a88de3a9919e0ba3c69328801525aa14a559bd84ebaf"
         },
         {
           "path": "package/wifi/EnumaWifiDriver.cpp",
@@ -5035,7 +5035,7 @@
         {
           "path": "package/camera/EnumaCameraDriver.cpp",
           "kind": "source",
-          "sha256": "6d7c23655f6f2eb79da3da9ffc7b6a9f6e7eadd6618fbca46ed88e52b0ab4aae"
+          "sha256": "cd8414f6ccc6d9293622ee9c2d4ae4614df2818a210c42183fa6cabfcc1769d0"
         },
         {
           "path": "package/video/EnumaVenusCore.h",
@@ -5233,7 +5233,7 @@
         {
           "path": "package/power/EnumaThermal.cpp",
           "kind": "source",
-          "sha256": "113321bc0f1793178de03a8dbc4ecaf94e5416525fd127589b6ea28c4f2a68f8"
+          "sha256": "b47caeebf85473cd25a7570cfd2f2b2ce585143e68b55d24897257263ccd0d67"
         },
         {
           "path": "package/power/EnumaThermalCore.c",
@@ -5658,7 +5658,7 @@
         {
           "path": "profiles/enuma/sched-prim-object.py",
           "kind": "source",
-          "sha256": "c63348c13c020ee22bc48e34185b0381674c18fc01516dc5b5726edc3779abcf"
+          "sha256": "e14c1658282a650b593da6e92b22e82d63aadeeb7b4f56d86c57f8acf189f5d1"
         },
         {
           "path": "profiles/enuma/ipc-object.py",
@@ -5703,7 +5703,7 @@
         {
           "path": "profiles/enuma/tg-iso-objects.py",
           "kind": "source",
-          "sha256": "05bee2c39fe4ec6355e585238cb9bba2679d8f66d2af90e8275e62d681e95af0"
+          "sha256": "cc4c75b1e3039a74803678a2a99d6408d912b47e5a1dab987856cbb2081ffbbf"
         },
         {
           "path": "profiles/enuma/ipc-object.py",
