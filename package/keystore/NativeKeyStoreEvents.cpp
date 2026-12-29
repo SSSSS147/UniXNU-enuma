@@ -10,6 +10,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
+#include <sys/systm.h>
 #include "EnumaPasscodeCore.h"
 #include "EnumaMiniAcmCore.h"
 
@@ -65,6 +66,45 @@ static void broadcastAksEvent(uint32_t type) {
 static void ensureLocks() {
     if (!g_acm_lock) g_acm_lock = IOLockAlloc();
     if (!g_aks_lock) g_aks_lock = IOLockAlloc();
+}
+
+static void zeroBuf(void *p, size_t n) {
+    volatile uint8_t *b = static_cast<volatile uint8_t *>(p);
+    while (n--) *b++ = 0u;
+}
+
+static IOReturn resolveAksSecret(uint64_t ptr, uint64_t len, bool isACM, uint32_t purpose,
+                                 bool allowEmpty, uint8_t *out, size_t cap, size_t *outLen) {
+    if (!out || !outLen) return kAksError;
+    *outLen = 0u;
+    if (len == 0u) {
+        return allowEmpty ? kIOReturnSuccess : kAksError;
+    }
+    if (isACM) {
+        if (ptr == 0u || len != kACMHandleSize) return kAksError;
+        uint8_t handle[kACMHandleSize];
+        if (copyin((user_addr_t)ptr, handle, kACMHandleSize) != 0) {
+            zeroBuf(handle, sizeof(handle));
+            return kAksError;
+        }
+        size_t sz = cap;
+        bool found = false;
+        if (g_acm_lock) IOLockLock(g_acm_lock);
+        if (g_acm_state) {
+            found = mini_acm_lookup_passphrase(g_acm_state, handle, purpose, out, &sz);
+        }
+        if (g_acm_lock) IOLockUnlock(g_acm_lock);
+        zeroBuf(handle, sizeof(handle));
+        if (found) {
+            *outLen = sz;
+            return kIOReturnSuccess;
+        }
+        return allowEmpty ? kIOReturnSuccess : kAksError;
+    }
+    if (ptr == 0u || len > cap) return kAksError;
+    if (copyin((user_addr_t)ptr, out, (size_t)len) != 0) return kAksError;
+    *outLen = (size_t)len;
+    return kIOReturnSuccess;
 }
 
 static bool passcodeResetEnabled() {
@@ -487,8 +527,14 @@ public:
                 if (g_aks_lock) IOLockUnlock(g_aks_lock);
                 rc = (prc == ENUMA_PKB_OK) ? writeOutput(args, wire, wlen) : kAksError;
             } else {
-                args->scalarOutputCount = 0;
                 rc = kIOReturnSuccess;
+            }
+            if (selector == kSelCreateBag && rc == kIOReturnSuccess &&
+                args->scalarOutputCount >= 1 && args->scalarOutput) {
+                args->scalarOutput[0] = kSystemHandle;
+                args->scalarOutputCount = 1;
+            } else if (!args->structureOutput && !args->structureOutputDescriptor) {
+                args->scalarOutputCount = 0;
             }
             break;
         }
@@ -505,12 +551,75 @@ public:
                 }
                 if (g_aks_lock) IOLockUnlock(g_aks_lock);
             } else {
+                rc = kIOReturnSuccess;
+            }
+            if (rc == kIOReturnSuccess && args->scalarOutputCount >= 1 && args->scalarOutput) {
+                args->scalarOutput[0] = kSystemHandle;
+                args->scalarOutputCount = 1;
+            } else {
+                args->scalarOutputCount = 0;
+            }
+            break;
+        }
+        case kSelChangeSecretOpts: {
+            if (args->scalarInputCount >= 7 && args->scalarInput) {
+                const uint64_t *in = args->scalarInput;
+                const uint64_t oldPtr = in[3];
+                const uint64_t oldLen = in[4];
+                const uint64_t newPtr = in[5];
+                const uint64_t newLen = in[6];
+                const uint32_t opts = (args->scalarInputCount >= 12) ? (uint32_t)in[11] : 0u;
+                const bool isACM = (opts & 0x04u) != 0u;
+                uint8_t oldSecret[kACMMaxPassphraseLen];
+                uint8_t newSecret[kACMMaxPassphraseLen];
+                size_t oldSecretLen = 0u, newSecretLen = 0u;
+                const bool allowOldEmpty = !g_kb.has_passcode;
+                rc = resolveAksSecret(oldPtr, oldLen, isACM, 0u, allowOldEmpty,
+                                      oldSecret, sizeof(oldSecret), &oldSecretLen);
+                if (rc == kIOReturnSuccess) {
+                    rc = resolveAksSecret(newPtr, newLen, isACM, UINT32_MAX, true,
+                                          newSecret, sizeof(newSecret), &newSecretLen);
+                }
+                if (rc == kIOReturnSuccess) {
+                    uint64_t now_s = monotonicSeconds();
+                    uint8_t salt[ENUMA_PKB_SALT_LEN];
+                    for (size_t i = 0; i < ENUMA_PKB_SALT_LEN; ++i)
+                        salt[i] = (uint8_t)(g_kb.device_key_id[i & 7] ^ (uint8_t)(i * 17u + 0x5Au));
+                    if (g_aks_lock) IOLockLock(g_aks_lock);
+                    int prc = (newSecretLen == 0u)
+                        ? enuma_pkb_delete_passcode(&g_kb, oldSecret, oldSecretLen, now_s)
+                        : enuma_pkb_set_passcode(&g_kb, oldSecret, oldSecretLen, newSecret, newSecretLen, salt, now_s);
+                    if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                    rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                         (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+                    if (rc == kIOReturnSuccess) {
+                        emitState = true;
+                        if (args->scalarOutputCount >= 1 && args->scalarOutput) {
+                            args->scalarOutput[0] = kSystemHandle;
+                            args->scalarOutputCount = 1;
+                        }
+                    }
+                }
+                zeroBuf(oldSecret, sizeof(oldSecret));
+                zeroBuf(newSecret, sizeof(newSecret));
+            } else if (args->structureInput && args->structureInputSize > 0u) {
+                const uint8_t *pw = static_cast<const uint8_t *>(args->structureInput);
+                const size_t pwLen = args->structureInputSize;
+                uint64_t now_s = monotonicSeconds();
+                uint8_t salt[ENUMA_PKB_SALT_LEN];
+                for (size_t i = 0; i < ENUMA_PKB_SALT_LEN; ++i) salt[i] = (uint8_t)(g_kb.device_key_id[i & 7] ^ (uint8_t)(i * 17u + 0x5Au));
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                int prc = enuma_pkb_set_passcode(&g_kb, nullptr, 0u, pw, pwLen, salt, now_s);
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                     (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+                if (rc == kIOReturnSuccess) emitState = true;
+            } else {
                 args->scalarOutputCount = 0;
                 rc = kIOReturnSuccess;
             }
             break;
         }
-        case kSelChangeSecretOpts:
         case kSelChangeSecretEpilogue: {
             if (args->structureInput && args->structureInputSize > 0u) {
                 const uint8_t *pw = static_cast<const uint8_t *>(args->structureInput);
@@ -534,17 +643,147 @@ public:
         case kSelLockDevice20:
         case kSelLockBag: {
             if (g_aks_lock) IOLockLock(g_aks_lock);
+            uint32_t wasLocked = g_kb.locked;
             (void)enuma_pkb_lock(&g_kb);
+            emitState = (g_kb.has_passcode && !wasLocked && g_kb.locked);
             if (g_aks_lock) IOLockUnlock(g_aks_lock);
             args->scalarOutputCount = 0;
-            emitState = true;
             rc = kIOReturnSuccess;
             break;
         }
         case kSelUnlockDevice:
-        case kSelUnlockBag:
+        case kSelUnlockBag: {
+            if (args->scalarInputCount >= 3 && args->scalarInput) {
+                const uint64_t *in = args->scalarInput;
+                const uint64_t secPtr = in[1];
+                const uint64_t secLen = in[2];
+                const bool isACM = (args->scalarInputCount >= 4 && in[3] != 0u);
+                uint8_t secret[kACMMaxPassphraseLen];
+                size_t secretLen = 0u;
+                rc = resolveAksSecret(secPtr, secLen, isACM, 0u, !g_kb.has_passcode,
+                                      secret, sizeof(secret), &secretLen);
+                if (rc == kIOReturnSuccess) {
+                    uint64_t now_s = monotonicSeconds();
+                    if (g_aks_lock) IOLockLock(g_aks_lock);
+                    uint32_t wasLocked = g_kb.locked;
+                    uint32_t hadFirst = g_kb.first_unlock_fired;
+                    int prc = enuma_pkb_unlock(&g_kb, secret, secretLen, now_s);
+                    if (prc == ENUMA_PKB_OK) {
+                        if (wasLocked && !g_kb.locked) emitState = true;
+                        if (!hadFirst && g_kb.first_unlock_fired) emitFirst = true;
+                    }
+                    if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                    rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                         (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+                }
+                zeroBuf(secret, sizeof(secret));
+            } else if (args->structureInput && args->structureInputSize > 0u) {
+                const uint8_t *pw = static_cast<const uint8_t *>(args->structureInput);
+                uint64_t now_s = monotonicSeconds();
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                uint32_t wasLocked = g_kb.locked;
+                uint32_t hadFirst = g_kb.first_unlock_fired;
+                int prc = enuma_pkb_unlock(&g_kb, pw, args->structureInputSize, now_s);
+                if (prc == ENUMA_PKB_OK) {
+                    if (wasLocked && !g_kb.locked) emitState = true;
+                    if (!hadFirst && g_kb.first_unlock_fired) emitFirst = true;
+                }
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                     (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+            } else {
+                args->scalarOutputCount = 0;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        }
         case kSelVerifyPassword: {
-            if (args->structureInput && args->structureInputSize > 0u) {
+            if (args->scalarInputCount >= 5 && args->scalarInput) {
+                const uint64_t packedPtr = args->scalarInput[2];
+                const uint64_t packedLen = args->scalarInput[3];
+                const bool isACM = (args->scalarInput[4] != 0u);
+                if (packedPtr == 0u || packedLen < 4u || packedLen > 512u) {
+                    rc = kAksError;
+                    break;
+                }
+                uint8_t packed[512];
+                if (copyin((user_addr_t)packedPtr, packed, (size_t)packedLen) != 0) {
+                    zeroBuf(packed, sizeof(packed));
+                    rc = kAksError;
+                    break;
+                }
+                uint32_t itemLen = (uint32_t)packed[0] | ((uint32_t)packed[1] << 8) |
+                                   ((uint32_t)packed[2] << 16) | ((uint32_t)packed[3] << 24);
+                if (4u + (size_t)itemLen > (size_t)packedLen) {
+                    zeroBuf(packed, sizeof(packed));
+                    rc = kAksError;
+                    break;
+                }
+                const uint8_t *itemPtr = packed + 4u;
+                uint32_t acmLen = 0u;
+                const uint8_t *acmPtr = nullptr;
+                size_t nextOff = 4u + (size_t)itemLen;
+                if (nextOff + 4u <= (size_t)packedLen) {
+                    acmLen = (uint32_t)packed[nextOff] | ((uint32_t)packed[nextOff + 1u] << 8) |
+                             ((uint32_t)packed[nextOff + 2u] << 16) | ((uint32_t)packed[nextOff + 3u] << 24);
+                    if (nextOff + 4u + (size_t)acmLen <= (size_t)packedLen && acmLen > 0u) {
+                        acmPtr = packed + nextOff + 4u;
+                    } else {
+                        acmLen = 0u;
+                    }
+                }
+                uint8_t secret[kACMMaxPassphraseLen];
+                size_t secretLen = 0u;
+                if (isACM) {
+                    if (itemLen != kACMHandleSize) {
+                        zeroBuf(packed, sizeof(packed));
+                        rc = kAksError;
+                        break;
+                    }
+                    size_t sz = sizeof(secret);
+                    bool found = false;
+                    if (g_acm_lock) IOLockLock(g_acm_lock);
+                    if (g_acm_state) {
+                        found = mini_acm_lookup_passphrase(g_acm_state, itemPtr, 0u, secret, &sz);
+                    }
+                    if (g_acm_lock) IOLockUnlock(g_acm_lock);
+                    if (!found) {
+                        if (!g_kb.has_passcode) {
+                            secretLen = 0u;
+                        } else {
+                            zeroBuf(packed, sizeof(packed));
+                            zeroBuf(secret, sizeof(secret));
+                            rc = kAksError;
+                            break;
+                        }
+                    } else {
+                        secretLen = sz;
+                    }
+                } else {
+                    if (itemLen > sizeof(secret)) {
+                        zeroBuf(packed, sizeof(packed));
+                        rc = kAksError;
+                        break;
+                    }
+                    if (itemLen > 0u) memcpy(secret, itemPtr, itemLen);
+                    secretLen = itemLen;
+                }
+                uint64_t now_s = monotonicSeconds();
+                if (g_aks_lock) IOLockLock(g_aks_lock);
+                int prc = enuma_pkb_unlock(&g_kb, secret, secretLen, now_s);
+                if (g_aks_lock) IOLockUnlock(g_aks_lock);
+                rc = (prc == ENUMA_PKB_OK) ? kIOReturnSuccess :
+                     (prc == ENUMA_PKB_ERR_BACKOFF ? kAksBackoff : kAksError);
+                if (rc == kIOReturnSuccess && !isACM && acmPtr && acmLen == kACMHandleSize) {
+                    if (g_acm_lock) IOLockLock(g_acm_lock);
+                    if (g_acm_state) {
+                        (void)mini_acm_stash_passphrase(g_acm_state, acmPtr, 0u, secret, secretLen);
+                    }
+                    if (g_acm_lock) IOLockUnlock(g_acm_lock);
+                }
+                zeroBuf(packed, sizeof(packed));
+                zeroBuf(secret, sizeof(secret));
+            } else if (args->structureInput && args->structureInputSize > 0u) {
                 const uint8_t *pw = static_cast<const uint8_t *>(args->structureInput);
                 uint64_t now_s = monotonicSeconds();
                 if (g_aks_lock) IOLockLock(g_aks_lock);

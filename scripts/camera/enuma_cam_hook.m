@@ -71,6 +71,7 @@ static _Atomic uint32_t gParsedCfgHooked = 0u;
 static _Atomic uint32_t gFmtHooked = 0u;
 static _Atomic uint32_t gGraphHooked = 0u;
 static _Atomic uint32_t gSrcNodeHooked = 0u;
+static _Atomic uint32_t gStreamHooked = 0u;
 
 static void (*gOrigHandleChanged)(id, SEL, id) = NULL;
 static id (*gOrigVendorInit)(id, SEL, void *, void *, id) = NULL;
@@ -80,6 +81,8 @@ static id (*gOrigCopyStreamsWithUIDs)(id, SEL, id, id, int *) = NULL;
 static BOOL (*gOrigGraphCommit)(id, SEL, long long, NSError **) = NULL;
 static BOOL (*gOrigGraphStart)(id, SEL, NSError **) = NULL;
 static BOOL (*gOrigSrcNodeStart)(id, SEL, NSError **) = NULL;
+static int (*gOrigSrcNodeConfigure)(id, SEL, id) = NULL;
+static int (*gOrigStreamSetFmt)(id, SEL, int) = NULL;
 static id (*gOrigParsedCfgInit)(id, SEL, id, BOOL, id) = NULL;
 static id (*gOrigBackingsInit)(id, SEL, NSArray *, NSDictionary *, NSDictionary *, NSDictionary *) = NULL;
 static void (*gOrigBackingsAdd)(id, SEL, NSArray *) = NULL;
@@ -578,6 +581,34 @@ static BOOL hook_graphStart(id self, SEL _cmd, NSError **errOut)
     return ok;
 }
 
+static int hook_srcNodeConfigure(id self, SEL _cmd, id cfg)
+{
+    atomic_fetch_or(&gParsedDiag[3], (1u << 26));
+    int rc = gOrigSrcNodeConfigure ? gOrigSrcNodeConfigure(self, _cmd, cfg) : -1;
+    if (rc == 0) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 27));
+    } else {
+        uint32_t cur = atomic_load(&gParsedDiag[3]);
+        atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)rc & 0xFFFFu));
+    }
+    c7_report_all();
+    return rc;
+}
+
+static int hook_streamSetActiveFmt(id self, SEL _cmd, int idx)
+{
+    atomic_fetch_or(&gParsedDiag[3], (1u << 28));
+    int rc = gOrigStreamSetFmt ? gOrigStreamSetFmt(self, _cmd, idx) : -1;
+    if (rc == 0) {
+        atomic_fetch_or(&gParsedDiag[3], (1u << 29));
+    } else {
+        uint32_t cur = atomic_load(&gParsedDiag[3]);
+        atomic_store(&gParsedDiag[3], (cur & 0xFFFF0000u) | ((uint32_t)rc & 0xFFFFu));
+    }
+    c7_report_all();
+    return rc;
+}
+
 static BOOL hook_srcNodeStart(id self, SEL _cmd, NSError **errOut)
 {
     atomic_fetch_or(&gParsedDiag[3], (1u << 24));
@@ -947,15 +978,24 @@ static BOOL enuma_enrich_single_format(id fmt, BOOL setDefault)
         changed = YES;
     }
 
-    if (orig[@"IrisSupported"] == nil) {
+    id irisCur = orig[@"IrisSupported"];
+    if (irisCur == nil || ([irisCur isKindOfClass:[NSNumber class]] && [(NSNumber *)irisCur boolValue])) {
         if (!d) d = [orig mutableCopy];
-        d[@"IrisSupported"] = @YES;
+        d[@"IrisSupported"] = @NO;
         changed = YES;
     }
 
-    if (orig[@"HighPhotoQualitySupported"] == nil) {
+    id hpqCur = orig[@"HighPhotoQualitySupported"];
+    if (hpqCur == nil || ([hpqCur isKindOfClass:[NSNumber class]] && [(NSNumber *)hpqCur boolValue])) {
         if (!d) d = [orig mutableCopy];
-        d[@"HighPhotoQualitySupported"] = @YES;
+        d[@"HighPhotoQualitySupported"] = @NO;
+        changed = YES;
+    }
+
+    id secCur = orig[@"SecondaryScalerUnavailable"];
+    if (secCur == nil || ([secCur isKindOfClass:[NSNumber class]] && ![(NSNumber *)secCur boolValue])) {
+        if (!d) d = [orig mutableCopy];
+        d[@"SecondaryScalerUnavailable"] = @YES;
         changed = YES;
     }
 
@@ -1387,6 +1427,23 @@ static void try_install_hooks(void)
                 Method mSt = class_getInstanceMethod(cls, sel_registerName("start:"));
                 if (mSt) {
                     gOrigSrcNodeStart = (BOOL (*)(id, SEL, NSError **))method_setImplementation(mSt, (IMP)hook_srcNodeStart);
+                }
+                Method mCfg = class_getInstanceMethod(cls, sel_registerName("configure:"));
+                if (mCfg) {
+                    gOrigSrcNodeConfigure = (int (*)(id, SEL, id))method_setImplementation(mCfg, (IMP)hook_srcNodeConfigure);
+                }
+            }
+        }
+    }
+
+    if (!atomic_load(&gStreamHooked)) {
+        Class cls = objc_getClass("BWFigVideoCaptureStream");
+        if (cls) {
+            uint32_t exp = 0u;
+            if (atomic_compare_exchange_strong(&gStreamHooked, &exp, 1u)) {
+                Method mFmt = class_getInstanceMethod(cls, sel_registerName("setActiveFormatIndex:"));
+                if (mFmt) {
+                    gOrigStreamSetFmt = (int (*)(id, SEL, int))method_setImplementation(mFmt, (IMP)hook_streamSetActiveFmt);
                 }
             }
         }

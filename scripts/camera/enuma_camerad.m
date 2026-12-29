@@ -149,6 +149,7 @@ static void *cam_capture_thread(void *arg);
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)p error:(NSError **)error {
     if (p.activeFormatIndex && p.activeFormatIndex.unsignedIntegerValue < self.formats.count) {
         self.activeFormatIndex = p.activeFormatIndex.unsignedIntegerValue;
+        mark_stage(0x400u);
     }
     return YES;
 }
