@@ -47,6 +47,12 @@ static _Atomic uint32_t gHookStage = 0u;
 static _Atomic uint32_t gRemapHits = 0u;
 static _Atomic uint32_t gLastOpenRc = 0xFFFFFFFFu;
 static _Atomic uint32_t gClassLoaded = 0u;
+static _Atomic uint32_t gDiagSummary = 0u; /* r6: count|str|num|vid|attrs|dt17|idMatch */
+static _Atomic uint32_t gDiagEntries = 0u; /* r7: 4x8b (dt<<3 | pos<<1 | isVid), or call counts if r6==0 */
+static _Atomic uint32_t gCallsInit = 0u;
+static _Atomic uint32_t gCallsAdd = 0u;
+static _Atomic uint32_t gCallsInfos = 0u;
+static _Atomic uint32_t gCallsShared = 0u;
 static _Atomic uint32_t gDumpBudget = 12u;
 
 static _Atomic uint32_t gVendorHooked = 0u;
@@ -97,10 +103,19 @@ static void c7_report_all(void)
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
     atomic_store(&gLastOpenRc, (uint32_t)kr);
     if (kr == KERN_SUCCESS) {
+        const uint32_t sum = atomic_load(&gDiagSummary);
+        uint32_t r7 = atomic_load(&gDiagEntries);
+        if (sum == 0u) {
+            uint32_t ci = atomic_load(&gCallsInit); if (ci > 255u) ci = 255u;
+            uint32_t ca = atomic_load(&gCallsAdd); if (ca > 255u) ca = 255u;
+            uint32_t cf = atomic_load(&gCallsInfos); if (cf > 255u) cf = 255u;
+            uint32_t cs = atomic_load(&gCallsShared); if (cs > 255u) cs = 255u;
+            r7 = (ci << 24) | (ca << 16) | (cf << 8) | cs;
+        }
         c7_report_conn(conn, 4u, atomic_load(&gHookStage));
         c7_report_conn(conn, 5u, atomic_load(&gRemapHits));
-        c7_report_conn(conn, 6u, (uint32_t)kr);
-        c7_report_conn(conn, 7u, atomic_load(&gClassLoaded));
+        c7_report_conn(conn, 6u, sum);
+        c7_report_conn(conn, 7u, r7);
         IOServiceClose(conn);
     }
     IOObjectRelease(svc);
@@ -170,6 +185,8 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
         c7_logf("%s: count=%lu", caller, (unsigned long)infos.count);
     }
 
+    uint32_t nStr = 0u, nNum = 0u, nVid = 0u, nAttrs = 0u, nDt17 = 0u, nId = 0u;
+    uint32_t packedEntries = 0u;
     NSMutableArray *result = nil;
     for (NSUInteger i = 0; i < infos.count; ++i) {
         id entry = infos[i];
@@ -181,6 +198,33 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
         id mediaType = dict[@"MediaType"];
         id attrsObj = dict[@"Attributes"];
         NSDictionary *attrs = [attrsObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)attrsObj : nil;
+        const BOOL isStr = [mediaType isKindOfClass:[NSString class]];
+        const BOOL isNum = [mediaType isKindOfClass:[NSNumber class]];
+        const BOOL isVid = enuma_is_video_media_type(mediaType);
+        const BOOL idMatch = attrs ? enuma_dict_matches_camera(dict, attrs) : NO;
+        if (isStr && nStr < 15u) nStr++;
+        if (isNum && nNum < 15u) nNum++;
+        if (isVid && nVid < 15u) nVid++;
+        if (attrs && nAttrs < 15u) nAttrs++;
+        id dtObj = attrs ? attrs[@"DeviceType"] : nil;
+        id posObj = attrs ? attrs[@"Position"] : nil;
+        if ([dtObj isKindOfClass:[NSNumber class]] && [(NSNumber *)dtObj intValue] == 17 && nDt17 < 15u) nDt17++;
+        if (idMatch && nId < 15u) nId++;
+        if (i < 4u) {
+            uint32_t dtCode = 0x1Eu;
+            if (!attrs) {
+                dtCode = 0x1Fu;
+            } else if ([dtObj isKindOfClass:[NSNumber class]]) {
+                int v = [(NSNumber *)dtObj intValue];
+                dtCode = (v >= 0 && v < 30) ? (uint32_t)v : 0x1Du;
+            }
+            uint32_t posCode = 0u;
+            if ([posObj isKindOfClass:[NSNumber class]]) {
+                int pv = [(NSNumber *)posObj intValue];
+                posCode = (pv >= 0 && pv <= 3) ? (uint32_t)pv : 3u;
+            }
+            packedEntries |= (((dtCode & 0x1Fu) << 3) | ((posCode & 0x3u) << 1) | (isVid ? 1u : 0u)) << (i * 8u);
+        }
 
         if (doLog) {
             c7_logf("  [%lu] mt=%s(%s) cid=%s uid=%s name=%s dt=%s pos=%s",
@@ -231,6 +275,17 @@ static NSArray *enuma_remap_source_infos(NSArray *infos, const char *caller, BOO
                 curType ? [[curType description] UTF8String] : "-",
                 curPos ? [[curPos description] UTF8String] : "-");
     }
+    const uint32_t cnt = (infos.count > 255u) ? 255u : (uint32_t)infos.count;
+    const uint32_t summary = cnt | (nStr << 8) | (nNum << 12) | (nVid << 16) |
+                             (nAttrs << 20) | (nDt17 << 24) | (nId << 28);
+    const uint32_t prevSum = atomic_load(&gDiagSummary);
+    if (prevSum == 0u || (summary & 0xFFu) > (prevSum & 0xFFu) || nDt17 > 0u || nId > 0u) {
+        atomic_store(&gDiagSummary, summary);
+        atomic_store(&gDiagEntries, packedEntries);
+        if (outChanged && summary != prevSum) {
+            *outChanged = YES;
+        }
+    }
     return result ? result : infos;
 }
 
@@ -253,6 +308,7 @@ static id hook_backingsInit(id self, SEL _cmd,
                             NSDictionary *h264Settings)
 {
     const uint32_t prev = atomic_fetch_or(&gHookStage, 0x80u);
+    atomic_fetch_add(&gCallsInit, 1u);
     BOOL changed = NO;
     NSArray *mapped = enuma_remap_source_infos(infos, "backingsInit", &changed);
     id ret = gOrigBackingsInit ? gOrigBackingsInit(self, _cmd, mapped, commonSettings, hevcSettings, h264Settings) : nil;
@@ -265,6 +321,7 @@ static id hook_backingsInit(id self, SEL _cmd,
 static void hook_backingsAdd(id self, SEL _cmd, NSArray *infos)
 {
     const uint32_t prev = atomic_fetch_or(&gHookStage, 0x100u);
+    atomic_fetch_add(&gCallsAdd, 1u);
     BOOL changed = NO;
     NSArray *mapped = enuma_remap_source_infos(infos, "backingsAdd", &changed);
     if (gOrigBackingsAdd) {
@@ -278,6 +335,7 @@ static void hook_backingsAdd(id self, SEL _cmd, NSArray *infos)
 static NSArray *hook_backingsInfos(id self, SEL _cmd)
 {
     const uint32_t prev = atomic_fetch_or(&gHookStage, 0x200u);
+    atomic_fetch_add(&gCallsInfos, 1u);
     NSArray *orig = gOrigBackingsInfos ? gOrigBackingsInfos(self, _cmd) : nil;
     BOOL changed = NO;
     NSArray *mapped = enuma_remap_source_infos(orig, "backingsInfos", &changed);
@@ -319,6 +377,7 @@ static void check_existing_shared_backings(Class backingsCls)
         return;
     }
     atomic_fetch_or(&gHookStage, 0x400u);
+    atomic_fetch_add(&gCallsShared, 1u);
     Ivar iv = class_getInstanceVariable(object_getClass(shared), "_sourceInfoDictionaries");
     if (iv) {
         id cur = object_getIvar(shared, iv);
@@ -436,10 +495,7 @@ static void enuma_cam_hook_init(void)
                 const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
                 atomic_store(&gLastOpenRc, (uint32_t)kr);
                 if (kr == KERN_SUCCESS) {
-                    c7_report_conn(conn, 4u, atomic_load(&gHookStage));
-                    c7_report_conn(conn, 5u, atomic_load(&gRemapHits));
-                    c7_report_conn(conn, 6u, (uint32_t)kr);
-                    c7_report_conn(conn, 7u, atomic_load(&gClassLoaded));
+                    c7_report_all();
                     IOServiceClose(conn);
                     IOObjectRelease(svc);
                     break;

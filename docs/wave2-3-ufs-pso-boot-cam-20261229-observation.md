@@ -45,3 +45,15 @@
 
 ## 5. 电源状态
 - Boot #2 测试后 `BATT_FG m_ok=1 m_mv=4422 m_ma=-307 m_soc=99`（净放电 `> 100 mA`），已立即安全重启回 `fastboot` 保电。
+
+## 6. 补充实机取证（Boot #3–#5：`#53` / `#51` / `#48` / `#22`）
+- **`#53` 横屏渲染回归（4/4 实拍通过，已从 `ISSUES.md` 移除）**：
+  - 通过 `OsmoAction5pro` 实拍完成横屏 `orient 3` 全部 4 个视图复核：App 资源库（`land_lib3.jpg`）、负一屏（`land_today4.jpg`）、Spotlight（`land_spot.jpg`）、控制中心（`land_cc_final.jpg`，修正 `2560×1600` 坐标系后 `swipe 2550 1550 1800 1550 300` 拉出）；背景壁纸均呈完整横屏比例、无竖屏压缩，卡片与模块连续圆角正常。
+- **`#51` 微信前台点击与闪退取证**：
+  - Boot #3 点击 `(1310, 864)`：`UFS_ASYNC r +657 / w +905 err=0 pk=31`、`GPU_JOB +196 long +1 max=14274`、`DPU_DIRECT +193 maxus=9532`、`GPU_REC n=0`；黑屏后触发 `CRASH #4`：`WeChat pid=239` `Library not loaded: @rpath/xfile.framework/xfile`（当前平板安装的 `WeChat.app` 缺失该框架）。
+- **`#48` 开机时间 Phase 2 早启 `klog` 精确拆解（Boot #4/#5，保留 29/29 系统 App）**：
+  - `early_klog.txt`：`35.48s → 36.89s`（内核挂载、`NGPUADD2` 摘要快路径、overlay、firstboot prefs、GPU/HID bringup）全部仅 **`1.41s`**。
+  - `klog_50s.txt` / `klog_65s.txt`：`launchd` `36.9s` 启动 → 并行 PIL（`adsp 41.6–43.0s`、`wifi 46.9–47.7s`、`slpi 49.4–49.8s`）→ **`49.8–61.7s` 静默 `11.9s`** → **`enuma-sr: call=1 size=0xc45ed000 slide=1 kr=0`（`61.68s`, `+24.8s`）** → `keybagd/exclaves-boot/MSUEarlyBootTask (63.6–64.6s)` → `SpringBoard (65.9s)` → `FLIP_1 (78.8s)` → `FLIP_4 (79.6s)`。
+- **`#22` 摄像头 `enuma_cam_hook.dylib` `r6`/`r7` 标量取证（Boot #5，`CDHash=e51b7b6a6c307dcbc9c59ca10134169af69c471a`）**：
+  - `CAM st=6 rc=0 front=0x885a camss=0x00040800 ldo=0x53 rdy=1`、`CAM_CAP st=7 pkts=1234 ecc=0x0 crc=0 bytes=2465856 fsr=0x0`；
+  - `CAM_C5 svc=1 ops=0x02020003 st=0 seq=0 r0..3=0x1f,0x0,0x0,0x0 r4..7=0x7f3,0x0,0x0,0x1010801`——证实 `FigCaptureSourceBackings` 共调用 **11 次**（`init=1, add=1, infos=8, shared=1`），**全部返回空数组（`r6=0`）**，且 `handleCMIOChanged`（`r4&0x08`）从未触发。
