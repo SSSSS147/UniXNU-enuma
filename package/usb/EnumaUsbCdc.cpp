@@ -3188,7 +3188,7 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                 tx_enqueue_str(c, "\r\n");
             }
             if (&enuma_baseband_get_snap_lines) {
-                char snap_buf[1280];
+                char snap_buf[1536];
                 if (enuma_baseband_get_snap_lines(snap_buf, sizeof(snap_buf)) > 0) {
                     tx_enqueue_str(c, snap_buf);
                 }

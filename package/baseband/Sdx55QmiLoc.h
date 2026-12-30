@@ -124,6 +124,13 @@ struct sdx55_loc_fsm {
     uint32_t ind_cnt;
     uint16_t last_msg_id;
     uint16_t last_qmi_err;
+    uint16_t last_ind_id;
+    uint16_t reg_err;
+    uint16_t op_err;
+    uint16_t inj_err;
+    uint16_t start_err;
+    uint16_t stop_err;
+    uint8_t  start_step;        // 0=idle, 1=wait_op_mode, 2=wait_inj_time, 3=wait_start_resp
     struct sdx55_gnss_fix fix;
 };
 
@@ -141,6 +148,9 @@ struct sdx55_probe_summary {
     uint32_t uim_status_valid;
     uint8_t  uim_card_present;  // 0=absent, 1=present
     uint8_t  uim_num_cards;
+    uint8_t  uim_app_type;      // 0=none, 1=SIM, 2=USIM, ...
+    uint8_t  uim_app_state;     // 0=unknown, 1=detected, 2=pin1_req, 7=ready
+    uint8_t  uim_pin1_state;    // 0=unknown, 1=enabled_not_verified, 2=verified, 3=disabled
     uint32_t nas_reg_valid;
     uint8_t  nas_reg_state;     // 0=unregistered, 1=registered, etc.
     uint8_t  nas_rat;           // radio_if code
@@ -177,6 +187,8 @@ enum sdx55_loc_action sdx55_loc_fsm_on_reg_resp(struct sdx55_loc_fsm *fsm, uint1
 enum sdx55_loc_action sdx55_loc_fsm_on_op_mode_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms);
 enum sdx55_loc_action sdx55_loc_fsm_on_inj_time_resp(struct sdx55_loc_fsm *fsm, uint64_t now_ms);
 void sdx55_loc_fsm_on_start_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms);
+void sdx55_loc_fsm_on_stop_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err);
+void sdx55_loc_fsm_on_ind(struct sdx55_loc_fsm *fsm, uint16_t msg_id);
 void sdx55_loc_fsm_on_fix(struct sdx55_loc_fsm *fsm, uint64_t now_ms);
 
 // Redacted diagnostic formatter (NEVER prints raw latitude/longitude).

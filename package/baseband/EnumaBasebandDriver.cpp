@@ -20,6 +20,7 @@ extern "C" {
 #include "Sdx55Mhi.h"
 #include "Sdx55Rmtfs.h"
 #include "Sdx55QmiLoc.h"
+#include "Sdx55Tftp.h"
 #include "../audio/J716fFat16.h"
 #include "../AppsSmmuLock.h"
 #include "../EnumaSpmiLock.h"
@@ -1150,6 +1151,18 @@ static volatile uint32_t g_snap_ok_latched = 0u;
 static volatile uint32_t g_snap_err_latched = 0u;
 static volatile int g_last_qrtr_tx_rc = 0;
 static volatile uint64_t g_dms_op_rx_ms = 0ULL;
+
+struct DmsHistEntry {
+    uint32_t t_rel_ms;
+    uint8_t  op_mode;
+    uint8_t  hw_restricted;
+    uint16_t offline_reason;
+};
+static DmsHistEntry g_dms_hist[12] = {};
+static volatile uint32_t g_dms_hist_cnt = 0u;
+static uint64_t g_dms_hist_t0_ms = 0ULL;
+static uint64_t g_dms_hist_last_poll_ms = 0ULL;
+static uint32_t g_dms_hist_polls = 0u;
 static volatile uint64_t g_first_m2_ms = 0ULL;
 static volatile uint32_t g_rmtfs_lookup_cnt = 0u;
 static volatile int g_rmtfs_ann_rc = -1;
@@ -1318,31 +1331,189 @@ static void bb_qrtr_send_lookups(void)
     }
 }
 
-static void bb_qrtr_reply_lookup(uint32_t dst_node, uint32_t req_svc)
+// Minimal QRTR TFTP (0x1000 v3/v1) adapter: /readonly/* -> modem_a FAT16 (RO), /readwrite/* -> volatile RAM (ZERO UFS writes).
+struct BbTftpRamFile {
+    uint8_t used;
+    char path[192];
+    uint32_t size;
+    uint8_t data[16384];
+};
+struct BbTftpRoHandle {
+    uint8_t used;
+    uint8_t is_ram;
+    uint8_t ram_idx;
+    J716fFat16File fat;
+};
+static struct sdx55_tftp_state g_tftp = {};
+static J716fFat16Vol g_tftp_fat_vol = {};
+static uint32_t g_tftp_fat_lun = 0u;
+static bool g_tftp_fat_ready = false;
+static BbTftpRamFile g_tftp_ram[8] = {};
+static BbTftpRoHandle g_tftp_handles[SDX55_TFTP_SLOTS] = {};
+static uint32_t g_qrtr_lkp_svcs[8] = {};
+static volatile uint32_t g_qrtr_lkp_cnt = 0u;
+
+static int bb_tftp_send_cb(void *, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+                           const uint8_t *buf, uint32_t len)
 {
-    uint8_t ctrl[SDX55_QRTR_CTRL_PKT_SIZE];
-    if (g_rmtfs_inited && (req_svc == 0u || req_svc == SDX55_RMTFS_SERVICE_ID)) {
-        __atomic_add_fetch(&g_rmtfs_lookup_cnt, 1u, __ATOMIC_RELAXED);
-        memset(ctrl, 0, sizeof(ctrl));
-        const uint32_t cmd = SDX55_QRTR_TYPE_NEW_SERVER;
-        const uint32_t svc = SDX55_RMTFS_SERVICE_ID;
-        const uint32_t vi  = (SDX55_RMTFS_SERVICE_INSTANCE << 8) | SDX55_RMTFS_SERVICE_VERSION;
-        const uint32_t nd  = ENUMA_BB_QRTR_LOCAL_NODE;
-        const uint32_t pt  = SDX55_RMTFS_LOCAL_PORT;
-        memcpy(ctrl + 0u,  &cmd, 4u);
-        memcpy(ctrl + 4u,  &svc, 4u);
-        memcpy(ctrl + 8u,  &vi,  4u);
-        memcpy(ctrl + 12u, &nd,  4u);
-        memcpy(ctrl + 16u, &pt,  4u);
-        size_t pkt_len = 0u;
-        if (sdx55_qrtr_encode_v2(g_bb_tx_buf, sizeof(g_bb_tx_buf), &pkt_len,
-                                 SDX55_QRTR_TYPE_NEW_SERVER,
-                                 ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
-                                 dst_node, SDX55_QRTR_PORT_CTRL,
-                                 ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-            (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+    return (bb_qrtr_send_rc(src_port, dst_node, dst_port, buf, len) == SDX55_OK) ? 0 : -1;
+}
+
+static void bb_tftp_store_ram_cb(void *, const char *path, uint32_t path_len, uint64_t offset,
+                                 const uint8_t *src, uint32_t len)
+{
+    if (!path || path_len == 0u || path_len >= 192u || !src) return;
+    int idx = -1;
+    for (int i = 0; i < 8; ++i) {
+        if (g_tftp_ram[i].used && strlen(g_tftp_ram[i].path) == path_len &&
+            memcmp(g_tftp_ram[i].path, path, path_len) == 0) {
+            idx = i;
+            break;
+        }
+        if (!g_tftp_ram[i].used && idx < 0) idx = i;
+    }
+    if (idx < 0) return;
+    if (!g_tftp_ram[idx].used) {
+        memset(&g_tftp_ram[idx], 0, sizeof(g_tftp_ram[idx]));
+        g_tftp_ram[idx].used = 1u;
+        memcpy(g_tftp_ram[idx].path, path, path_len);
+        g_tftp_ram[idx].path[path_len] = '\0';
+    } else if (offset == 0ULL) {
+        g_tftp_ram[idx].size = 0u;
+    }
+    if (offset < sizeof(g_tftp_ram[idx].data)) {
+        uint32_t room = static_cast<uint32_t>(sizeof(g_tftp_ram[idx].data) - offset);
+        uint32_t take = (len < room) ? len : room;
+        memcpy(g_tftp_ram[idx].data + offset, src, take);
+        if (offset + take > g_tftp_ram[idx].size) {
+            g_tftp_ram[idx].size = static_cast<uint32_t>(offset + take);
         }
     }
+}
+
+static int bb_tftp_open_ro_cb(void *, const char *path, uint32_t path_len, void **out_h, uint64_t *out_sz)
+{
+    if (!path || path_len == 0u || path_len >= 192u || !out_h || !out_sz) return -1;
+    for (uint32_t i = 0u; i + 1u < path_len; ++i) {
+        if (path[i] == '.' && path[i + 1u] == '.') return -1;
+    }
+    int hslot = -1;
+    for (int i = 0; i < static_cast<int>(SDX55_TFTP_SLOTS); ++i) {
+        if (!g_tftp_handles[i].used) { hslot = i; break; }
+    }
+    if (hslot < 0) return -1;
+
+    // 1) Check volatile RAM store first (/readwrite/* written earlier in this session).
+    for (int i = 0; i < 8; ++i) {
+        if (g_tftp_ram[i].used && strlen(g_tftp_ram[i].path) == path_len &&
+            memcmp(g_tftp_ram[i].path, path, path_len) == 0) {
+            g_tftp_handles[hslot].used = 1u;
+            g_tftp_handles[hslot].is_ram = 1u;
+            g_tftp_handles[hslot].ram_idx = static_cast<uint8_t>(i);
+            *out_h = &g_tftp_handles[hslot];
+            *out_sz = g_tftp_ram[i].size;
+            return 0;
+        }
+    }
+
+    // 2) Map /readonly/firmware/image/... (or /readonly/...) strictly READ-ONLY to modem_a FAT16.
+    if (!g_tftp_fat_ready) {
+        g_tftp_fat_ready = bb_mount_modem_fat16(&g_tftp_fat_vol, &g_tftp_fat_lun);
+    }
+    if (!g_tftp_fat_ready) return -1;
+
+    const char *rel = path;
+    static const char *const k_pfx[] = {
+        "/readonly/firmware/image/", "/readonly/vendor/firmware_mnt/image/",
+        "/readonly/vendor/firmware_mnt/", "/readonly/firmware/", "/readonly/", "/firmware/image/",
+    };
+    for (unsigned p = 0u; p < sizeof(k_pfx) / sizeof(k_pfx[0]); ++p) {
+        size_t pl = strlen(k_pfx[p]);
+        if (path_len > pl && memcmp(path, k_pfx[p], pl) == 0) {
+            rel = path + pl;
+            break;
+        }
+    }
+    while (*rel == '/') rel++;
+    char fpath[224];
+    snprintf(fpath, sizeof(fpath), "/image/%s", rel);
+    J716fFat16File ff = {};
+    if (j716f_fat16_find(&g_tftp_fat_vol, fpath, &ff) != J716F_FAT_OK) {
+        snprintf(fpath, sizeof(fpath), "/%s", rel);
+        if (j716f_fat16_find(&g_tftp_fat_vol, fpath, &ff) != J716F_FAT_OK) return -1;
+    }
+    g_tftp_handles[hslot].used = 1u;
+    g_tftp_handles[hslot].is_ram = 0u;
+    g_tftp_handles[hslot].fat = ff;
+    *out_h = &g_tftp_handles[hslot];
+    *out_sz = ff.size;
+    return 0;
+}
+
+static int bb_tftp_read_ro_cb(void *, void *h, uint64_t off, uint8_t *dst, uint32_t len)
+{
+    auto *rh = static_cast<BbTftpRoHandle *>(h);
+    if (!rh || !rh->used || !dst) return -1;
+    if (rh->is_ram) {
+        const auto &rf = g_tftp_ram[rh->ram_idx];
+        if (off >= rf.size || len > rf.size - off) return -1;
+        memcpy(dst, rf.data + off, len);
+        return 0;
+    }
+    return (j716f_fat16_read(&g_tftp_fat_vol, &rh->fat, static_cast<uint32_t>(off), dst, len) == J716F_FAT_OK) ? 0 : -1;
+}
+
+static void bb_tftp_close_ro_cb(void *, void *h)
+{
+    auto *rh = static_cast<BbTftpRoHandle *>(h);
+    if (rh) rh->used = 0u;
+}
+
+static const struct sdx55_tftp_ops g_tftp_ops = {
+    bb_tftp_open_ro_cb, bb_tftp_read_ro_cb, bb_tftp_close_ro_cb,
+    bb_tftp_store_ram_cb, bb_tftp_send_cb,
+};
+
+static void bb_qrtr_send_new_server(uint32_t dst_node, uint32_t svc, uint32_t ver, uint32_t port)
+{
+    uint8_t ctrl[SDX55_QRTR_CTRL_PKT_SIZE];
+    memset(ctrl, 0, sizeof(ctrl));
+    const uint32_t cmd = SDX55_QRTR_TYPE_NEW_SERVER;
+    const uint32_t vi  = ver; /* version in low byte, instance=0 in high byte */
+    const uint32_t nd  = ENUMA_BB_QRTR_LOCAL_NODE;
+    memcpy(ctrl + 0u,  &cmd, 4u);
+    memcpy(ctrl + 4u,  &svc, 4u);
+    memcpy(ctrl + 8u,  &vi,  4u);
+    memcpy(ctrl + 12u, &nd,  4u);
+    memcpy(ctrl + 16u, &port, 4u);
+    size_t pkt_len = 0u;
+    if (sdx55_qrtr_encode_v2(g_bb_tx_buf, sizeof(g_bb_tx_buf), &pkt_len,
+                             SDX55_QRTR_TYPE_NEW_SERVER,
+                             ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
+                             dst_node, SDX55_QRTR_PORT_CTRL,
+                             ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
+        (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+    }
+}
+
+static void bb_qrtr_reply_lookup(uint32_t dst_node, uint32_t req_svc)
+{
+    uint32_t lcnt = __atomic_load_n(&g_qrtr_lkp_cnt, __ATOMIC_RELAXED);
+    if (req_svc != 0u && lcnt < 8u) {
+        bool seen = false;
+        for (uint32_t i = 0u; i < lcnt; ++i) {
+            if (g_qrtr_lkp_svcs[i] == req_svc) { seen = true; break; }
+        }
+        if (!seen) {
+            g_qrtr_lkp_svcs[lcnt] = req_svc;
+            __atomic_store_n(&g_qrtr_lkp_cnt, lcnt + 1u, __ATOMIC_RELEASE);
+        }
+    }
+    if (req_svc == 0u || req_svc == SDX55_TFTP_SERVICE) {
+        bb_qrtr_send_new_server(dst_node, SDX55_TFTP_SERVICE, SDX55_TFTP_VERSION_V3, SDX55_TFTP_PORT_V3);
+        bb_qrtr_send_new_server(dst_node, SDX55_TFTP_SERVICE, SDX55_TFTP_VERSION_V1, SDX55_TFTP_PORT_V1);
+    }
+    uint8_t ctrl[SDX55_QRTR_CTRL_PKT_SIZE];
     memset(ctrl, 0, sizeof(ctrl));
     const uint32_t cmd = SDX55_QRTR_TYPE_NEW_SERVER;
     memcpy(ctrl + 0u, &cmd, 4u);
@@ -1522,7 +1693,9 @@ static void bb_qrtr_send_hello_and_sync(void)
                              ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
         (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, hello_len);
     }
-    // Phase 5: apps.mbn owns QMI RMTFS (0x0E) locally; skip duplicate host advertisement.
+    // Announce read-only/volatile-RAM QRTR TFTP server (0x1000 v3 & v1) for SDX55M MCFG carrier config.
+    bb_qrtr_send_new_server(0xFFFFFFFFu, SDX55_TFTP_SERVICE, SDX55_TFTP_VERSION_V3, SDX55_TFTP_PORT_V3);
+    bb_qrtr_send_new_server(0xFFFFFFFFu, SDX55_TFTP_SERVICE, SDX55_TFTP_VERSION_V1, SDX55_TFTP_PORT_V1);
     bb_qrtr_send_lookups();
 }
 
@@ -1721,16 +1894,9 @@ static void baseband_worker(void *, wait_result_t)
         nullptr, bb_bar0_rd32, bb_bar0_wr32, bb_dma_alloc, bb_dma_free, bb_delay_ms, bb_dma_sync,
     };
 
-    // Initialize RAM-backed RMTFS shared region once at the head of g_arena so
-    // Sahara retries can rewind g_arena.cursor without disturbing g_rmtfs_shared.
-    if (!g_rmtfs_inited) {
-        rc = bb_init_ram_rmtfs();
-        if (rc == SDX55_OK) {
-            g_rmtfs_inited = true;
-        } else {
-            IOLog("enuma bb: bb_init_ram_rmtfs failed rc=%d\n", rc);
-        }
-    }
+    // Phase 6: apps.mbn owns QMI RMTFS (0x0E) locally; skip redundant 8 MiB RAM RMTFS preload.
+    (void)bb_init_ram_rmtfs;
+    (void)g_rmtfs_inited;
     const size_t arena_mhi_mark = g_arena.cursor;
 
     // Release AppsSmmuLock once SMMU CB7 + PCIe2 RC/EP/BAR0/MSI setup is complete so
@@ -1922,6 +2088,25 @@ static void baseband_worker(void *, wait_result_t)
             bb_loc_exec_action(sdx55_loc_fsm_release(&g_loc_fsm, now_ms));
             did_work = true;
         }
+        // Early 5s DMS_GET_OP_MODE transition timeline (10 polls every 500 ms after DMS discovery).
+        if (g_dms_srv.active && g_dms_hist_polls < 10u) {
+            if (g_dms_hist_t0_ms == 0ULL) {
+                g_dms_hist_t0_ms = now_ms;
+            }
+            if (g_dms_hist_polls == 0u || (now_ms - g_dms_hist_last_poll_ms) >= 500u) {
+                uint8_t dms_sdu[16];
+                size_t dms_len = 0u;
+                uint16_t txn = g_probe_txn++;
+                if (g_probe_txn == 0u) g_probe_txn = 10u;
+                if (sdx55_probe_encode_empty_req(dms_sdu, sizeof(dms_sdu), &dms_len, txn,
+                                                 SDX55_DMS_MSG_GET_OP_MODE) == SDX55_LOC_OK) {
+                    (void)bb_qrtr_send_rc(SDX55_PROBE_PORT_DMS, g_dms_srv.node, g_dms_srv.port,
+                                          dms_sdu, static_cast<uint32_t>(dms_len));
+                }
+                g_dms_hist_last_poll_ms = now_ms;
+                g_dms_hist_polls++;
+            }
+        }
         if (now_ms - last_tick_ms >= 1000u) {
             last_tick_ms = now_ms;
             bb_mhi_poll_state_locked();
@@ -2052,7 +2237,12 @@ static void baseband_worker(void *, wait_result_t)
                     }
                 }
             } else if (pkt.type == SDX55_QRTR_TYPE_DATA && pkt.payload && pkt.payload_len > 0u) {
-                if (pkt.dst_port == SDX55_RMTFS_LOCAL_PORT) {
+                if (pkt.dst_port == SDX55_TFTP_PORT_V1 || pkt.dst_port == SDX55_TFTP_PORT_V3 ||
+                    (pkt.dst_port >= SDX55_TFTP_XFER_PORT_BASE &&
+                     pkt.dst_port < SDX55_TFTP_XFER_PORT_BASE + SDX55_TFTP_SLOTS)) {
+                    (void)sdx55_tftp_serve(&g_tftp, pkt.dst_port, pkt.src_node, pkt.src_port,
+                                           pkt.payload, pkt.payload_len, &g_tftp_ops, nullptr);
+                } else if (pkt.dst_port == SDX55_RMTFS_LOCAL_PORT) {
                     rmtfs_qmi_cnt++;
                     size_t resp_len = 0u;
                     if (sdx55_rmtfs_handle_qmi(&g_rmtfs, pkt.payload, pkt.payload_len,
@@ -2063,9 +2253,19 @@ static void baseband_worker(void *, wait_result_t)
                     }
                 } else if (pkt.dst_port == SDX55_PROBE_PORT_DMS) {
                     (void)sdx55_probe_decode_dms_rev(pkt.payload, pkt.payload_len, &g_probe_sum);
-                    if (sdx55_probe_decode_dms_op_mode(pkt.payload, pkt.payload_len, &g_probe_sum) == SDX55_LOC_OK &&
-                        __atomic_load_n(&g_dms_op_rx_ms, __ATOMIC_RELAXED) == 0ULL) {
-                        __atomic_store_n(&g_dms_op_rx_ms, now_ms, __ATOMIC_RELEASE);
+                    if (sdx55_probe_decode_dms_op_mode(pkt.payload, pkt.payload_len, &g_probe_sum) == SDX55_LOC_OK) {
+                        if (__atomic_load_n(&g_dms_op_rx_ms, __ATOMIC_RELAXED) == 0ULL) {
+                            __atomic_store_n(&g_dms_op_rx_ms, now_ms, __ATOMIC_RELEASE);
+                        }
+                        uint32_t hidx = __atomic_load_n(&g_dms_hist_cnt, __ATOMIC_RELAXED);
+                        if (hidx < 12u) {
+                            uint64_t t0 = (g_dms_hist_t0_ms != 0ULL) ? g_dms_hist_t0_ms : now_ms;
+                            g_dms_hist[hidx].t_rel_ms = (now_ms >= t0) ? static_cast<uint32_t>(now_ms - t0) : 0u;
+                            g_dms_hist[hidx].op_mode = g_probe_sum.dms_op_mode;
+                            g_dms_hist[hidx].hw_restricted = g_probe_sum.dms_hw_restricted;
+                            g_dms_hist[hidx].offline_reason = g_probe_sum.dms_offline_reason;
+                            __atomic_store_n(&g_dms_hist_cnt, hidx + 1u, __ATOMIC_RELEASE);
+                        }
                     }
                     if (sdx55_probe_decode_dms_set_op_mode(pkt.payload, pkt.payload_len, &g_probe_sum) == SDX55_LOC_OK) {
                         IOLog("enuma bb: DMS_SET_OP_MODE resp err=%u\n", (unsigned)g_probe_sum.dms_set_op_err);
@@ -2114,19 +2314,17 @@ static void baseband_worker(void *, wait_result_t)
                                 bb_loc_exec_action(sdx55_loc_fsm_on_inj_time_resp(&g_loc_fsm, now_ms));
                             } else if (msg_id == SDX55_LOC_MSG_START) {
                                 sdx55_loc_fsm_on_start_resp(&g_loc_fsm, qmi_err, now_ms);
+                            } else if (msg_id == SDX55_LOC_MSG_STOP) {
+                                sdx55_loc_fsm_on_stop_resp(&g_loc_fsm, qmi_err);
                             }
                         }
                     } else if (qtype == SDX55_QMI_TYPE_IND) {
-                        g_loc_fsm.ind_cnt++;
-                        g_loc_fsm.last_msg_id = msg_id;
-                        if (msg_id == SDX55_LOC_MSG_SET_OP_MODE && g_loc_fsm.state == SDX55_LOC_STATE_STARTING) {
-                            bb_loc_exec_action(sdx55_loc_fsm_on_op_mode_resp(&g_loc_fsm, 0u, now_ms));
-                        } else if (msg_id == SDX55_LOC_MSG_INJECT_UTC_TIME && g_loc_fsm.state == SDX55_LOC_STATE_STARTING) {
-                            bb_loc_exec_action(sdx55_loc_fsm_on_inj_time_resp(&g_loc_fsm, now_ms));
-                        } else {
+                        sdx55_loc_fsm_on_ind(&g_loc_fsm, msg_id);
+                        if (msg_id == SDX55_LOC_MSG_POS_REPORT_IND) {
                             if (sdx55_loc_decode_position_ind(pkt.payload, pkt.payload_len, &g_loc_fsm.fix) == SDX55_LOC_OK) {
                                 sdx55_loc_fsm_on_fix(&g_loc_fsm, now_ms);
                             }
+                        } else if (msg_id == SDX55_LOC_MSG_GNSS_SV_INFO_IND) {
                             (void)sdx55_loc_decode_sv_info_ind(pkt.payload, pkt.payload_len, &g_loc_fsm.fix);
                         }
                     }
@@ -2292,9 +2490,14 @@ extern "C" int enuma_baseband_get_snap_lines(char *out, size_t cap)
                       "BB_RMTFS seed=%u/%u/%u/%u req=%u open=%u alloc=%u r=%u w=%u err=%u last_err=%u sync=%u lkp=%u ann=%d\r\n"
                       "BB_SAH_EFS id16=%u:%u:%llu:%llu id17=%u:%u:%llu:%llu id20=%u:%u:%llu:%llu\r\n",
                       g_rmtfs_seed_bytes[0], g_rmtfs_seed_bytes[1], g_rmtfs_seed_bytes[2], g_rmtfs_seed_bytes[3],
-                      g_rmtfs.req_count, g_rmtfs.open_cnt, g_rmtfs.alloc_cnt,
-                      g_rmtfs.rw_read_cnt, g_rmtfs.rw_write_cnt, g_rmtfs.dev_err_cnt,
-                      g_rmtfs.last_err, g_rmtfs.sync_count,
+                      __atomic_load_n(&g_rmtfs.req_count, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.open_cnt, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.alloc_cnt, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.rw_read_cnt, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.rw_write_cnt, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.dev_err_cnt, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.last_err, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs.sync_count, __ATOMIC_RELAXED),
                       __atomic_load_n(&g_rmtfs_lookup_cnt, __ATOMIC_RELAXED),
                       __atomic_load_n(&g_rmtfs_ann_rc, __ATOMIC_RELAXED),
                       __atomic_load_n(&g_sahara_efs_src[0], __ATOMIC_ACQUIRE),
@@ -2312,6 +2515,44 @@ extern "C" int enuma_baseband_get_snap_lines(char *out, size_t cap)
     if (w3 > 0) {
         if (static_cast<size_t>(n + w3) < cap) n += w3;
         else n = static_cast<int>(cap - 1u);
+    }
+    uint32_t hcnt = __atomic_load_n(&g_dms_hist_cnt, __ATOMIC_ACQUIRE);
+    if (hcnt > 0u && static_cast<size_t>(n) + 16u < cap) {
+        int wh = snprintf(out + n, cap - static_cast<size_t>(n), "BB_DMS_HIST");
+        if (wh > 0 && static_cast<size_t>(n + wh) < cap) n += wh;
+        for (uint32_t i = 0u; i < hcnt && i < 12u; ++i) {
+            int we = snprintf(out + n, cap - static_cast<size_t>(n), " %u:%u",
+                              g_dms_hist[i].t_rel_ms, static_cast<unsigned>(g_dms_hist[i].op_mode));
+            if (we > 0 && static_cast<size_t>(n + we) < cap) n += we;
+            else break;
+        }
+        int wn = snprintf(out + n, cap - static_cast<size_t>(n), "\r\n");
+        if (wn > 0 && static_cast<size_t>(n + wn) < cap) n += wn;
+    }
+    if (static_cast<size_t>(n) + 64u < cap) {
+        int wt = snprintf(out + n, cap - static_cast<size_t>(n),
+                          "BB_TFTP req=%u r=%u w=%u miss=%u ref=%u blk=%u err=%u",
+                          __atomic_load_n(&g_tftp.reqs, __ATOMIC_RELAXED),
+                          __atomic_load_n(&g_tftp.reads, __ATOMIC_RELAXED),
+                          __atomic_load_n(&g_tftp.writes, __ATOMIC_RELAXED),
+                          __atomic_load_n(&g_tftp.missing, __ATOMIC_RELAXED),
+                          __atomic_load_n(&g_tftp.refused, __ATOMIC_RELAXED),
+                          __atomic_load_n(&g_tftp.blocks_sent, __ATOMIC_RELAXED),
+                          __atomic_load_n(&g_tftp.send_err, __ATOMIC_RELAXED));
+        if (wt > 0 && static_cast<size_t>(n + wt) < cap) n += wt;
+        uint32_t lcnt = __atomic_load_n(&g_qrtr_lkp_cnt, __ATOMIC_ACQUIRE);
+        if (lcnt > 0u) {
+            int wl = snprintf(out + n, cap - static_cast<size_t>(n), " lkp=");
+            if (wl > 0 && static_cast<size_t>(n + wl) < cap) n += wl;
+            for (uint32_t i = 0u; i < lcnt && i < 8u; ++i) {
+                int we = snprintf(out + n, cap - static_cast<size_t>(n), "%s0x%x",
+                                  (i ? "," : ""), g_qrtr_lkp_svcs[i]);
+                if (we > 0 && static_cast<size_t>(n + we) < cap) n += we;
+                else break;
+            }
+        }
+        int wn = snprintf(out + n, cap - static_cast<size_t>(n), "\r\n");
+        if (wn > 0 && static_cast<size_t>(n + wn) < cap) n += wn;
     }
     return n;
 }

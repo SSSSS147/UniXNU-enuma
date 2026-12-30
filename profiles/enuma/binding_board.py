@@ -149,6 +149,7 @@ def build_board(output, record, headers):
     shutil.copyfile(baseband_dir / "Sdx55Mhi.h", out / "Sdx55Mhi.h")
     shutil.copyfile(baseband_dir / "Sdx55Rmtfs.h", out / "Sdx55Rmtfs.h")
     shutil.copyfile(baseband_dir / "Sdx55QmiLoc.h", out / "Sdx55QmiLoc.h")
+    shutil.copyfile(baseband_dir / "Sdx55Tftp.h", out / "Sdx55Tftp.h")
     shutil.copyfile(qcom_bb_dir / "QcomBaseband.h", out / "QcomBaseband.h")
     def call(tag, argv, cwd):
         return run("board-" + tag, argv, cwd, output)

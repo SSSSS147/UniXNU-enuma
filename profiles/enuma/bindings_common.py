@@ -43,9 +43,39 @@ def one(text, before, after):
     return text.replace(before, after, 1)
 
 
+def _ccache_wrap(argv, output):
+    if os.environ.get("ENUMA_DISABLE_CCACHE") == "1":
+        return argv, None
+    ccache_bin = Path("/usr/bin/ccache")
+    if not ccache_bin.is_file() or not argv:
+        return argv, None
+    exe = os.path.basename(argv[0])
+    if "clang" not in exe:
+        return argv, None
+    # Skip assembly-only invocations (.s/.S) which ccache cannot cache usefully.
+    if any(a.endswith((".s", ".S")) for a in argv[1:]):
+        return argv, None
+    ccache_dir = DEVICE.parent / ".bk-cache" / "ccache"
+    if not ccache_dir.parent.is_dir():
+        return argv, None
+    try:
+        ccache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return argv, None
+    env = dict(os.environ)
+    env.update(
+        CCACHE_DIR=str(ccache_dir),
+        CCACHE_NOHASHDIR="1",
+        CCACHE_SLOPPINESS="pch_defines,time_macros,include_file_mtime,include_file_ctime",
+        CCACHE_BASEDIR=str(output),
+    )
+    return [str(ccache_bin), *argv], env
+
+
 def run(tag, argv, cwd, output):
     argv = [str(value) for value in argv]
-    result = subprocess.run(argv, cwd=cwd, text=True, stdout=subprocess.PIPE,
+    argv, env = _ccache_wrap(argv, output)
+    result = subprocess.run(argv, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     (output / (tag + ".log")).write_text(result.stdout)
     if result.returncode:

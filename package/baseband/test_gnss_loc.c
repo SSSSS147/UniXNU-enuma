@@ -55,7 +55,7 @@ static void test_loc_encoders(void) {
     uint8_t buf[128];
     size_t len = 0u;
     assert(sdx55_loc_encode_reg_events(buf, sizeof(buf), &len, 1u, 1) == SDX55_LOC_OK);
-    assert(len == 7u + 11u + 6u + 4u);
+    assert(len == 7u + 11u + 6u + 7u);
     assert(sdx55_loc_encode_reg_events(buf, sizeof(buf), &len, 2u, 0) == SDX55_LOC_OK);
     assert(len == 7u + 11u);
     assert(sdx55_loc_encode_reg_events(buf, 8u, &len, 3u, 0) == SDX55_LOC_ERR_TRUNC);
@@ -150,10 +150,15 @@ static void test_loc_on_demand_fsm(void) {
     assert(fsm.afw_fallback == 1u);
     assert(sdx55_loc_fsm_on_reg_resp(&fsm, 0u, 1020u) == SDX55_LOC_ACT_SEND_OP_MODE);
     assert(sdx55_loc_fsm_on_op_mode_resp(&fsm, 0u, 1030u) == SDX55_LOC_ACT_SEND_INJ_TIME);
+    /* Duplicate op_mode/inj_time callbacks (e.g. from IND) must be ignored. */
+    assert(sdx55_loc_fsm_on_op_mode_resp(&fsm, 0u, 1031u) == SDX55_LOC_ACT_NONE);
     assert(sdx55_loc_fsm_on_inj_time_resp(&fsm, 1040u) == SDX55_LOC_ACT_SEND_START);
+    assert(sdx55_loc_fsm_on_inj_time_resp(&fsm, 1041u) == SDX55_LOC_ACT_NONE);
     assert(fsm.state == SDX55_LOC_STATE_STARTING && fsm.start_count == 0u);
     sdx55_loc_fsm_on_start_resp(&fsm, 0u, 1050u);
     assert(fsm.state == SDX55_LOC_STATE_RUNNING && fsm.start_count == 1u);
+    sdx55_loc_fsm_on_start_resp(&fsm, 3u, 1051u); /* duplicate err=3 must NOT kill RUNNING */
+    assert(fsm.state == SDX55_LOC_STATE_RUNNING && fsm.start_err == 0u);
 
     // Second acquire while running -> refcount increments, no extra START.
     assert(sdx55_loc_fsm_acquire(&fsm, 1100u) == SDX55_LOC_ACT_NONE);
@@ -273,14 +278,17 @@ static void test_loc_wait_reg_timeout_and_dms_set_op(void) {
     assert(sdx55_loc_fsm_tick(&fsm, 4000u + SDX55_LOC_REG_BASIC_TIMEOUT_MS) == SDX55_LOC_ACT_NONE);
     assert(fsm.state == SDX55_LOC_STATE_OFF);
 
-    /* Redacted telemetry contains rx=/last= and never coordinates. */
+    /* Redacted telemetry contains rx=/last=/ind=/errs= and never coordinates. */
     fsm.resp_cnt = 2u;
-    fsm.ind_cnt = 5u;
     fsm.last_msg_id = SDX55_LOC_MSG_REG_EVENTS;
     fsm.last_qmi_err = 94u;
-    char diag[192];
+    fsm.reg_err = 94u;
+    sdx55_loc_fsm_on_ind(&fsm, SDX55_LOC_MSG_POS_REPORT_IND);
+    assert(fsm.ind_cnt == 1u && fsm.last_ind_id == SDX55_LOC_MSG_POS_REPORT_IND);
+    sdx55_loc_fsm_on_stop_resp(&fsm, 0u);
+    char diag[256];
     assert(sdx55_loc_format_diag(&fsm, diag, sizeof(diag)) > 0);
-    assert(strstr(diag, "rx=2/5 last=0x0021/94") != NULL);
+    assert(strstr(diag, "rx=2/1 last=0x0021/94 ind=0x0024 errs=94/-/-/-/0") != NULL);
 
     /* DMS_SET_OPERATING_MODE(ONLINE=0) encode/decode. */
     uint8_t req[32];

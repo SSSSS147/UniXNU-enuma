@@ -519,7 +519,7 @@ def build(output):
         set_work(work)
     tree = regen.TREE
     objpath = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
-    make = ["/usr/bin/make", "-j8", "-f", str(regen.XNU / "Makefile")]
+    make = ["/usr/bin/make", f"-j{min(os.cpu_count() or 8, 16)}", "-f", str(regen.XNU / "Makefile")]
     common = make_arguments(tree)
     targets = [f"build_all_recurse_into_{name}" for name in (*COMPONENTS, "config")]
     for _ in range(2):

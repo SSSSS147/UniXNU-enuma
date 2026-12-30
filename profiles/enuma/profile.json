@@ -2883,7 +2883,7 @@
         {
           "path": "profiles/enuma/xnu-objects.py",
           "kind": "source",
-          "sha256": "35ad3e81940d08f2e9ee45d7ea74e1a31df99168ef1febcc59f45ce5db161e96"
+          "sha256": "87bd32f7bff23a72458d7f7e7d6127adbb0a6f01cf690164332fcfe89db581bb"
         },
         {
           "path": "profiles/enuma/regen.py",
@@ -3262,7 +3262,7 @@
         {
           "path": "profiles/enuma/xnu-objects.py",
           "kind": "source",
-          "sha256": "35ad3e81940d08f2e9ee45d7ea74e1a31df99168ef1febcc59f45ce5db161e96"
+          "sha256": "87bd32f7bff23a72458d7f7e7d6127adbb0a6f01cf690164332fcfe89db581bb"
         },
         {
           "path": "profiles/enuma/regen.py",
@@ -3359,7 +3359,7 @@
         {
           "path": "profiles/enuma/xnu-objects.py",
           "kind": "source",
-          "sha256": "35ad3e81940d08f2e9ee45d7ea74e1a31df99168ef1febcc59f45ce5db161e96"
+          "sha256": "87bd32f7bff23a72458d7f7e7d6127adbb0a6f01cf690164332fcfe89db581bb"
         },
         {
           "path": "profiles/enuma/arm-drivers.py",
@@ -3437,7 +3437,7 @@
         {
           "path": "profiles/enuma/xnu-objects.py",
           "kind": "source",
-          "sha256": "35ad3e81940d08f2e9ee45d7ea74e1a31df99168ef1febcc59f45ce5db161e96"
+          "sha256": "87bd32f7bff23a72458d7f7e7d6127adbb0a6f01cf690164332fcfe89db581bb"
         },
         {
           "path": "profiles/enuma/arm-drivers.py",
@@ -3594,7 +3594,7 @@
         {
           "path": "profiles/enuma/xnu-objects.py",
           "kind": "source",
-          "sha256": "35ad3e81940d08f2e9ee45d7ea74e1a31df99168ef1febcc59f45ce5db161e96"
+          "sha256": "87bd32f7bff23a72458d7f7e7d6127adbb0a6f01cf690164332fcfe89db581bb"
         },
         {
           "path": "scripts/enuma_core_common.py",
@@ -3680,7 +3680,7 @@
         {
           "path": "profiles/enuma/xnu-objects.py",
           "kind": "source",
-          "sha256": "35ad3e81940d08f2e9ee45d7ea74e1a31df99168ef1febcc59f45ce5db161e96"
+          "sha256": "87bd32f7bff23a72458d7f7e7d6127adbb0a6f01cf690164332fcfe89db581bb"
         },
         {
           "path": "/mnt/d/Code/PortingiOS/UniXNU/scripts/build-corecrypto-14.py",
@@ -5261,12 +5261,17 @@
         {
           "path": "package/baseband/Sdx55QmiLoc.h",
           "kind": "source",
-          "sha256": "f52d803f31338ca3834be41f2af187ba176dc3be9eadd9ce2d8b7b6c4cd2fecc"
+          "sha256": "f92f10a6e49249fbe4c16239e73f20d5ba50eda41450a8a4b696be8023439dfd"
         },
         {
           "path": "package/baseband/Sdx55QmiLoc.c",
           "kind": "source",
-          "sha256": "cde3cad2e39105792539beb16404c546f85cf82070e62118998702e2a63006aa"
+          "sha256": "fe6a30192c95034a3499a6a5446b0076242dbaca9c9dbad370325759f55a881a"
+        },
+        {
+          "path": "package/baseband/Sdx55Tftp.h",
+          "kind": "source",
+          "sha256": "892ab52f2898c15813b29e7e4372b8d7d4faa5077b5d23eefa9b1df96a654d40"
         }
       ],
       "outputs": [
@@ -5833,7 +5838,7 @@
         {
           "path": "profiles/enuma/package.py",
           "kind": "source",
-          "sha256": "4285b6f53911e7eaa3d3e62ce40bc1447bf79b98992e21f661093877bb721859"
+          "sha256": "e2292ca0e1727aceb9add40c11321fdc6ff60562fe85ce43dc9d0362044ce802"
         },
         {
           "path": "scripts/validate_enuma_adt_gate.py",
@@ -5909,6 +5914,11 @@
             "generation": "Added mobile/Library/MobileInstallation and mobile/Library/FrontBoard (501:501 0755) in macOS 15.8.3 VM on 2026-12-01; staged at out/apple-inputs/data.ls-dirs-20261201.dbr (2,302,096 B packed; logical 2,146,996,224 B SHA-256 396522b82a961c06ae5abc1cf7b9563475c2f3955bf323ce8188b06b0769dd67)",
             "irreproducible": "Other declared inputs omit the original OS image and VM APFS state; a fresh seed has different APFS UUIDs and transaction metadata."
           }
+        },
+        {
+          "path": "profiles/enuma/boot_args.json",
+          "kind": "source",
+          "sha256": "41fae5ee4e30eb0038314e744c5442d98ad209615fd9082844eebbed348b5f18"
         }
       ],
       "outputs": [
@@ -5935,7 +5945,7 @@
         {
           "path": "profiles/enuma/package.py",
           "kind": "source",
-          "sha256": "4285b6f53911e7eaa3d3e62ce40bc1447bf79b98992e21f661093877bb721859"
+          "sha256": "e2292ca0e1727aceb9add40c11321fdc6ff60562fe85ce43dc9d0362044ce802"
         }
       ],
       "outputs": [
@@ -5962,7 +5972,7 @@
         {
           "path": "profiles/enuma/package.py",
           "kind": "source",
-          "sha256": "4285b6f53911e7eaa3d3e62ce40bc1447bf79b98992e21f661093877bb721859"
+          "sha256": "e2292ca0e1727aceb9add40c11321fdc6ff60562fe85ce43dc9d0362044ce802"
         },
         {
           "path": "configs/enuma_ufs_boot.toml",
