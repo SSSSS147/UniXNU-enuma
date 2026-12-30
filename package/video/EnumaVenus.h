@@ -22,6 +22,7 @@ extern "C" {
  */
 extern volatile uint32_t enuma_venus_diag[8];
 extern char enuma_venus_fw_ver[64];
+extern char enuma_venus_last_fault_str[160];
 
 void enuma_venus_start(void);
 int enuma_venus_run_self_test(char *out_buf, int out_cap);
@@ -31,6 +32,7 @@ int enuma_venus_is_ready(void);
 void enuma_venus_dcache_sync(const void *va, uint32_t len);
 int enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, uint64_t len);
 int enuma_venus_dcache_inv_probe_desc(void *iomem_desc, uint64_t y_bytes, uint64_t total_bytes);
+int enuma_venus_fullsync_is_enabled(void);
 extern volatile uint64_t enuma_venus_civac_calls;
 extern volatile uint64_t enuma_venus_civac_bytes;
 extern volatile uint64_t enuma_venus_civac_us;
@@ -38,6 +40,7 @@ int enuma_venus_send_cmd(const uint8_t *pkt, uint32_t len);
 int enuma_venus_read_msg(uint8_t *out_pkt, uint32_t cap, uint32_t *out_len);
 void enuma_venus_ensure_mvs0_on(void);
 int enuma_venus_smmu_map_desc(void *iomem_desc, uint32_t size, uint32_t *out_iova);
+int enuma_venus_smmu_remap_desc(uint32_t iova, void *iomem_desc, uint32_t size);
 void enuma_venus_smmu_unmap(uint32_t iova, uint32_t size);
 void enuma_venus_pause_rx(int pause);
 int enuma_venus_rx_paused(void);

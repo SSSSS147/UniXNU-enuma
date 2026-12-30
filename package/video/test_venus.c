@@ -222,6 +222,21 @@ int main(void)
         assert(enuma_venus_sample_is_all_zero(zeros, zeros, zeros, 0u) == 0);
     }
 
+    /* WRAPPER_INTR_MASK storm guard */
+    {
+        uint32_t base_mask = 0xFFFFu & ~(ENUMA_VIDC_WRAPPER_INTR_A2H_BIT | ENUMA_VIDC_WRAPPER_INTR_WDT_BIT);
+        assert(enuma_venus_irq_mask_update(ENUMA_VIDC_WRAPPER_INTR_A2H_BIT, base_mask) == base_mask);
+        assert(enuma_venus_irq_mask_update(0u, base_mask) == base_mask);
+        uint32_t wdt_masked = enuma_venus_irq_mask_update(ENUMA_VIDC_WRAPPER_INTR_WDT_BIT, base_mask);
+        assert((wdt_masked & ENUMA_VIDC_WRAPPER_INTR_WDT_BIT) != 0u);
+        assert((wdt_masked & ENUMA_VIDC_WRAPPER_INTR_A2H_BIT) == 0u);
+        uint32_t both_masked = enuma_venus_irq_mask_update(
+            ENUMA_VIDC_WRAPPER_INTR_A2H_BIT | ENUMA_VIDC_WRAPPER_INTR_WDT_BIT | (1u << 5), base_mask);
+        assert((both_masked & ENUMA_VIDC_WRAPPER_INTR_WDT_BIT) != 0u);
+        assert((both_masked & (1u << 5)) != 0u);
+        assert((both_masked & ENUMA_VIDC_WRAPPER_INTR_A2H_BIT) == 0u);
+    }
+
     free(qmem);
     printf("ALL VENUS CORE UNIT TESTS PASSED\n");
     return 0;

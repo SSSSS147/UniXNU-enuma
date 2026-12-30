@@ -931,15 +931,15 @@ int iris_media_close(unsigned device, uint32_t session)
         size_t plen = 0u;
         if (enuma_venus_encode_session_cmd(pkt, sizeof(pkt), ENUMA_HFI_CMD_SESSION_STOP, s->id, &plen) == 0) {
             (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
-            (void)wait_sync_locked(s, ENUMA_HFI_MSG_SESSION_STOP_DONE, 300u, nullptr, true);
+            (void)wait_sync_locked(s, ENUMA_HFI_MSG_SESSION_STOP_DONE, 1000u, nullptr, true);
         }
         if (enuma_venus_encode_session_cmd(pkt, sizeof(pkt), ENUMA_HFI_CMD_SESSION_RELEASE_RES, s->id, &plen) == 0) {
             (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
-            (void)wait_sync_locked(s, ENUMA_HFI_MSG_SESSION_REL_RES_DONE, 300u, nullptr, true);
+            (void)wait_sync_locked(s, ENUMA_HFI_MSG_SESSION_REL_RES_DONE, 600u, nullptr, true);
         }
         if (enuma_venus_encode_session_cmd(pkt, sizeof(pkt), ENUMA_HFI_CMD_SYS_SESSION_END, s->id, &plen) == 0) {
             (void)enuma_venus_send_cmd(pkt, static_cast<uint32_t>(plen));
-            (void)wait_sync_locked(s, ENUMA_HFI_MSG_SYS_SESSION_END_DONE, 300u, nullptr, true);
+            (void)wait_sync_locked(s, ENUMA_HFI_MSG_SYS_SESSION_END_DONE, 600u, nullptr, true);
         }
     }
     for (unsigned i = 0; i < kMaxInputs; ++i) unmap_ext_slot(s->in[i]);
@@ -1192,23 +1192,49 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer,
         if (vb->index >= kMaxInputs) { IOLockUnlock(g_media_lock); return 22; }
         ExtSlot &slot = s->in[vb->index];
         if (slot.memory != memory || !slot.mapped || slot.length != len) {
-            unmap_ext_slot(slot);
-            if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            if (slot.mapped && slot.queued) {
                 IOLockUnlock(g_media_lock);
-                return 14;
+                return 16; /* EBUSY: firmware still owns this input IOVA */
             }
-            uint32_t iova = 0u;
-            if (enuma_venus_smmu_map_desc(memory, align_up(len, 4096u), &iova) != 0) {
-                memory->complete(kIODirectionInOut);
-                IOLockUnlock(g_media_lock);
-                return 14;
+            const uint32_t aligned_len = align_up(len, 4096u);
+            if (slot.mapped && slot.iova != 0u && align_up(slot.length, 4096u) == aligned_len) {
+                if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                if (enuma_venus_smmu_remap_desc(slot.iova, memory, aligned_len) != 0) {
+                    memory->complete(kIODirectionInOut);
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                IOMemoryDescriptor *old_mem = slot.memory;
+                memory->retain();
+                slot.memory = memory;
+                slot.length = len;
+                slot.user = vb->plane.m;
+                if (old_mem) {
+                    old_mem->complete(kIODirectionInOut);
+                    old_mem->release();
+                }
+            } else {
+                unmap_ext_slot(slot);
+                if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                uint32_t iova = 0u;
+                if (enuma_venus_smmu_map_desc(memory, aligned_len, &iova) != 0) {
+                    memory->complete(kIODirectionInOut);
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                memory->retain();
+                slot.memory = memory;
+                slot.iova = iova;
+                slot.length = len;
+                slot.user = vb->plane.m;
+                slot.mapped = true;
             }
-            memory->retain();
-            slot.memory = memory;
-            slot.iova = iova;
-            slot.length = len;
-            slot.user = vb->plane.m;
-            slot.mapped = true;
         }
         memory->performOperation(kIOMemoryIncoherentIOFlush, 0, vb->plane.bytesused);
         uint8_t pkt[64];
@@ -1229,23 +1255,49 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer,
         if (vb->index >= kMaxCaptures) { IOLockUnlock(g_media_lock); return 22; }
         ExtSlot &slot = s->cap[vb->index];
         if (slot.memory != memory || !slot.mapped || slot.length != len) {
-            unmap_ext_slot(slot);
-            if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            if (slot.mapped && slot.queued) {
                 IOLockUnlock(g_media_lock);
-                return 14;
+                return 16; /* EBUSY: firmware still owns this capture IOVA */
             }
-            uint32_t iova = 0u;
-            if (enuma_venus_smmu_map_desc(memory, align_up(len, 4096u), &iova) != 0) {
-                memory->complete(kIODirectionInOut);
-                IOLockUnlock(g_media_lock);
-                return 14;
+            const uint32_t aligned_len = align_up(len, 4096u);
+            if (slot.mapped && slot.iova != 0u && align_up(slot.length, 4096u) == aligned_len) {
+                if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                if (enuma_venus_smmu_remap_desc(slot.iova, memory, aligned_len) != 0) {
+                    memory->complete(kIODirectionInOut);
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                IOMemoryDescriptor *old_mem = slot.memory;
+                memory->retain();
+                slot.memory = memory;
+                slot.length = len;
+                slot.user = vb->plane.m;
+                if (old_mem) {
+                    old_mem->complete(kIODirectionInOut);
+                    old_mem->release();
+                }
+            } else {
+                unmap_ext_slot(slot);
+                if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                uint32_t iova = 0u;
+                if (enuma_venus_smmu_map_desc(memory, aligned_len, &iova) != 0) {
+                    memory->complete(kIODirectionInOut);
+                    IOLockUnlock(g_media_lock);
+                    return 14;
+                }
+                memory->retain();
+                slot.memory = memory;
+                slot.iova = iova;
+                slot.length = len;
+                slot.user = vb->plane.m;
+                slot.mapped = true;
             }
-            memory->retain();
-            slot.memory = memory;
-            slot.iova = iova;
-            slot.length = len;
-            slot.user = vb->plane.m;
-            slot.mapped = true;
             /* Only invalidate the 192 B zero-frame probe regions (full sync opt-in via enuma-venus-fullsync=1). */
             uint64_t y_bytes = static_cast<uint64_t>(s->cap_stride) * static_cast<uint64_t>(s->cap_h_align);
             if (enuma_venus_dcache_inv_probe_desc(memory, y_bytes, slot.length) != 0) {

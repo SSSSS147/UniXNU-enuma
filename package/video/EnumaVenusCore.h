@@ -351,6 +351,12 @@ int enuma_hfi_queue_read(uint8_t *base, uint32_t q_idx, uint8_t *out_pkt, size_t
 int enuma_venus_sample_is_all_zero(const uint8_t *y_head, const uint8_t *y_mid,
                                    const uint8_t *uv_head, uint32_t sample_len);
 
+static inline uint32_t enuma_venus_irq_mask_update(uint32_t intr_status, uint32_t cur_mask)
+{
+    uint32_t non_a2h = intr_status & ~ENUMA_VIDC_WRAPPER_INTR_A2H_BIT;
+    return non_a2h ? (cur_mask | non_a2h) : cur_mask;
+}
+
 #ifdef __cplusplus
 }
 #endif

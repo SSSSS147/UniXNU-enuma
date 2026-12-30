@@ -60,6 +60,8 @@ ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 void enuma_venus_dcache_sync(const void *va, uint32_t len) __attribute__((weak_import));
 void enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, uint64_t len) __attribute__((weak_import));
+int enuma_venus_dcache_inv_probe_desc(void *iomem_desc, uint64_t y_bytes, uint64_t total_bytes) __attribute__((weak_import));
+int enuma_venus_fullsync_is_enabled(void) __attribute__((weak_import));
 int enuma_venus_desc_is_zero_frame(void *iomem_desc, uint64_t y_bytes, uint64_t total_bytes) __attribute__((weak_import));
 
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
@@ -370,6 +372,10 @@ struct Session {
     // after): Dpba asks for ExtendedPixelsBottom up to the padded height.
     bool direct = false;
     uint32_t extendBottom = 0;   // the ExtendedPixelsBottom the last Dpba asked for
+    // Pool surfaces already full-cleaned once in this session (skip redundant 1.47 MB dc civac on reuse).
+    uint32_t cleanedSurfaceIds[32] = {};
+    uint32_t cleanedCount = 0;
+    uint32_t cleanedNext = 0;
 
     IOLock *lock = nullptr;
     // Frames given (dfrm) and not yet in an OUTPUT buffer: Annex B, IOMalloc'd.
@@ -808,10 +814,28 @@ bool takeSurface(Session *s, unsigned index) {
     // clearing, an earlier frame's reader) go to memory now, before the device's frame would be overwritten by their eviction.
     // Use broadcast dc civac by VA instead of performOperation(kIOMemoryIncoherentIOFlush), which on SM8250 (FEAT_CCIDX=1)
     // degrades to single-core Set-0 DC CISW and leaves stale 0x00 UV cache lines visible to IO-coherent GPU TPL1.
-    if (&enuma_venus_dcache_sync_desc) {
-        enuma_venus_dcache_sync_desc(memory, 0, m.length);
-    } else {
-        memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
+    // Track up to 32 pool surface IOSurfaceIDs already cleaned in this session to avoid redundant 1.47 MB flushes on reuse.
+    const bool forceFullSync = (&enuma_venus_fullsync_is_enabled) && enuma_venus_fullsync_is_enabled();
+    bool surfCleaned = false;
+    if (!forceFullSync && view.id != 0u) {
+        for (uint32_t ci = 0; ci < s->cleanedCount; ++ci) {
+            if (s->cleanedSurfaceIds[ci] == view.id) {
+                surfCleaned = true;
+                break;
+            }
+        }
+    }
+    if (!surfCleaned) {
+        if (&enuma_venus_dcache_sync_desc) {
+            enuma_venus_dcache_sync_desc(memory, 0, m.length);
+        } else {
+            memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);
+        }
+        if (view.id != 0u) {
+            s->cleanedSurfaceIds[s->cleanedNext & 31u] = view.id;
+            s->cleanedNext = (s->cleanedNext + 1u) & 31u;
+            if (s->cleanedCount < 32u) ++s->cleanedCount;
+        }
     }
     m.bytes = reinterpret_cast<uint8_t *>(uintptr_t(view.base + view.plane[0].offset));   // echoed by the device, never read here
     memcpy(m.uuid, uuid, 16);
@@ -987,18 +1011,18 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
             handOverDropped(s, frame);
             return false;
         }
-        // Decoded in place: the surface goes as it is, once no line the guest's caches hold of it (prefetched while the device
-        // wrote) can stand in for what the device put there.
+        // Decoded in place: only invalidate the 192 B zero-frame probe regions (full sync opt-in via enuma-venus-fullsync=1).
         if (buffer.memory) {
-            if (&enuma_venus_dcache_sync_desc) {
+            const uint64_t yBytes = uint64_t(s->captureStride) * s->captureHeight;
+            if (&enuma_venus_dcache_inv_probe_desc) {
+                enuma_venus_dcache_inv_probe_desc(buffer.memory, yBytes, buffer.length);
+            } else if (&enuma_venus_dcache_sync_desc) {
                 enuma_venus_dcache_sync_desc(buffer.memory, 0, buffer.length);
             } else {
                 buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
             }
             if (&enuma_venus_desc_is_zero_frame &&
-                enuma_venus_desc_is_zero_frame(buffer.memory,
-                                               uint64_t(s->captureStride) * s->captureHeight,
-                                               buffer.length)) {
+                enuma_venus_desc_is_zero_frame(buffer.memory, yBytes, buffer.length)) {
                 vt_host_zero_frames = vt_host_zero_frames + 1;
                 handOverDropped(s, frame);
                 return false;

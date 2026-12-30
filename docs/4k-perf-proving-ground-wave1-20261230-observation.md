@@ -65,3 +65,24 @@
   - B 站活跃期：`IMP=108.1 MiB`, `BO=16.8 MiB`, `GPU lvl=6..7 busy=93%..99.9%`, `GPU_REC n=0`, `BO_METH free=520,074 µs (321次, 均值 1.62 ms/次)`, `PROF_WIFI scan_throttled=125 scan_air=1`, `PROF_DDR boost_votes=29->75`, `PROF_UFS async_r=744k async_w=112k pk=31 err=0 sense=0x0`。
   - 触控坐标勘误：`enuma_touch_inject_point(x_px, y_px)` 输入范围为 `X=0..2559, Y=0..1599`（对应竖屏宽/高比例缩放）。
 
+## 2026-12-30 抖音硬解 3 项异常根治与 10s 实机录像逐帧验证
+- **问题定位（实机 `COM4` 抓证）**：
+  1. **Venus 63M 中断风暴**：`venus_irq_isr()` 未屏蔽非 `A2H` 电平中断位（如 WDT）且 `vsmmu_refresh_fsr()` 未清锁存 `CB_FSR`，导致 `irq=63,451,808` 及 `klog` 每 35 µs 刷屏。
+  2. **CB8 Translation Fault → NoC 崩溃 → 2 秒卡死回退软解**：新增 `COM4 venus` 持久化 `VFAULT` 行抓获实锤：`VFAULT fsr=0x80000402 far=0x00000000271b9f00 pte=0xfd8d0643 near=unmap(0x27052000+0x168000) sfr=[NOC error: isr_status:0x20, PC1:0xdeadbead, PC2:]`——Venus 尾包 AXI 写回撞上 `unmap_ext_slot()` 临时清零 PTE 的空窗，触发固件崩溃及后续会话 `SYS_SESSION_INIT` 超时（`sfail=0x20000001/0xffff006e`）。
+  3. **`VtHost.cpp` 12.77 GB `dc civac` 泄漏 & 30fps GPU 钉死**：`emitFrame()` 与 `takeSurface()` 仍做整帧 1.47 MB `dc civac`；`binding_display.py` 稳态周期无滞回容忍导致 30fps 轻微抖动把 GPU 钉死在 `lvl=7 busy=1%`。
+- **修复方案**：
+  - `EnumaVenusCore.h` / `test_venus.c` / `EnumaVenus.cpp`：新增 `enuma_venus_irq_mask_update()`（含 ASan+UBSan 单测）在非 `A2H` 置位时屏蔽对应位；`vsmmu_refresh_fsr()` 写回清除 `CB_FSR`、限频前 8 次日志并导出 `VFAULT` 至 `COM4 venus`。
+  - `EnumaVenus.h/.cpp` + `EnumaVenusMedia.cpp`：新增**原地原子重映射 `enuma_venus_smmu_remap_desc()`**（先校验新物理页、绝不清零 PTE、等待 `CB_TLBSYNC` 完成后再释放旧描述符）；`iris_media_close()` 放宽 `STOP_DONE`/`REL_RES_DONE`/`SESSION_END_DONE` 超时至 `1000/600/600 ms`；`iris_media_qbuf()` 对仍在固件队列中的槽位返回 `EBUSY (16)`。
+  - `VtHost.cpp`：`emitFrame()` 改用 `enuma_venus_dcache_inv_probe_desc()`（192 B 探针失效）；`takeSurface()` 增加 32 槽 `view.id` (`IOSurfaceID`) 去重缓存（保留 `enuma-venus-fullsync=1` 回退）。
+  - `binding_display.py` / `EnumaGpuStage1.cpp`：稳态 60/30/24 fps 增加 ±1 vsync tick 滞回容忍，`miss_boost_active` 增加 `(busy_permille >= 100u || inflight > 0u)` 门控。
+- **修复前后实机 A/B 对比（抖音连切视频 + `OsmoAction5pro` 10s 录像逐帧检视）**：
+  | 指标 | 修复前（`f3b29c1`） | 修复后（原地重映射） | 变化 |
+  | --- | --- | --- | --- |
+  | `VENUS irq` | `63,451,808` | **`1,195`（407 帧）/ `2,053`（693 帧）** | **下降 > 30,000×** |
+  | `CB8 SMMU` (`smmu`) | `0x80000402`（崩溃） | **`0`（零 `VFAULT`）** | **根除** |
+  | `VMEDIA err` / `sfail` | `err=0x11`, `0x20000001/0xffff006e` | **`err=0x0`, `sfail=0x0/0x0`** | **全程硬解不断流** |
+  | `PROF_VENUS civac_bytes` | `12.77 GB`（`672.9 ms`） | **`32.6 MB`（`2.66 ms` / 407 帧） / `66.95 MB`（`4.28 ms` / 693 帧）** | **大幅下降（稳态每帧仅数百 B）** |
+  | 30fps `FRAMETIME` / `GPU` | `30.1 fps, p95=41.88ms, lvl=7` | **`30.0 fps`, 静置自动回落 `lvl=1 busy=0%`** | 稳定 |
+  | 10s 录像（`1000..6000 ms @ 6 fps`） | 前 2s 抽搐、2s 后卡死 | **连续 30 帧单调平滑前进、无绿帧/花块/卡顿** | 肉眼确认 |
+  | 桌面静置电池电流 | `m_ma=-91 mA` | **`99% 4453 mV, m_ma=+142 mA`（净充电）** | 通过 `<= 100 mA` 红线 |
+

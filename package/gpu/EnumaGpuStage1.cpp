@@ -2002,13 +2002,6 @@ void gpu_stage1_thread(void *, wait_result_t) {
                                     ? __atomic_load_n(&enuma_wi_overrun_until_ns, __ATOMIC_ACQUIRE) : 0ULL;
                                 const bool wi_overrun_active =
                                     gpu_thermal_boost_ok && ui_ready && (wi_ovr_ns != 0ULL) && (cur_ns < wi_ovr_ns);
-                                const bool miss_boost_active =
-                                    wi_overrun_active ||
-                                    (gpu_thermal_boost_ok && ui_ready && (last_miss_ns != 0ULL) &&
-                                    (cur_ns <= last_miss_ns || (cur_ns - last_miss_ns) <= gpu_miss_boost_ns));
-                                const bool touch_boost_active =
-                                    gpu_thermal_boost_ok && ui_ready && (gpu_boost_ms > 0u) && (last_touch_ns != 0ULL) &&
-                                    (cur_ns <= last_touch_ns || (cur_ns - last_touch_ns) <= gpu_boost_ns);
                                 const volatile uint32_t *fp = (&enuma_adreno_ring0_fence_ptr)
                                     ? __atomic_load_n(&enuma_adreno_ring0_fence_ptr, __ATOMIC_ACQUIRE) : nullptr;
                                 const uint32_t ring_sub = (&enuma_adreno_ring0_submitted)
@@ -2017,6 +2010,14 @@ void gpu_stage1_thread(void *, wait_result_t) {
                                 inflight =
                                     __atomic_load_n(&native_adreno_metal_diag.inflight, __ATOMIC_RELAXED) |
                                     (ring_inflight ? 1u : 0u);
+                                const bool miss_boost_active =
+                                    wi_overrun_active ||
+                                    (gpu_thermal_boost_ok && ui_ready && (last_miss_ns != 0ULL) &&
+                                    (busy_permille >= 100u || inflight > 0u) &&
+                                    (cur_ns <= last_miss_ns || (cur_ns - last_miss_ns) <= gpu_miss_boost_ns));
+                                const bool touch_boost_active =
+                                    gpu_thermal_boost_ok && ui_ready && (gpu_boost_ms > 0u) && (last_touch_ns != 0ULL) &&
+                                    (cur_ns <= last_touch_ns || (cur_ns - last_touch_ns) <= gpu_boost_ns);
                                 const uint64_t act_frame_ns = (&enuma_active_frame_ns)
                                     ? __atomic_load_n(&enuma_active_frame_ns, __ATOMIC_ACQUIRE) : 0ULL;
                                 const bool flip_active = ui_ready && (act_frame_ns != 0ULL) &&

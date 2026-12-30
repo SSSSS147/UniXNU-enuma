@@ -159,6 +159,7 @@ extern "C" volatile uint32_t enuma_venus_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_venus_clk_diag[2] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_venus_media_diag[14] __attribute__((weak_import));
 extern "C" char enuma_venus_fw_ver[64] __attribute__((weak_import));
+extern "C" char enuma_venus_last_fault_str[160] __attribute__((weak_import));
 extern "C" int enuma_venus_run_self_test(char *out_buf, int out_cap) __attribute__((weak_import));
 extern "C" volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
 extern "C" volatile uint32_t vt_paravirt_opens __attribute__((weak_import));
@@ -3354,6 +3355,11 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                          &enuma_venus_clk_diag ? enuma_venus_clk_diag[0] : 0u,
                          &enuma_venus_clk_diag ? enuma_venus_clk_diag[1] : 0u);
                 tx_enqueue_str(c, line);
+                if (&enuma_venus_last_fault_str && enuma_venus_last_fault_str[0] != '\0') {
+                    char fline[192];
+                    snprintf(fline, sizeof(fline), "VFAULT %s\r\n", enuma_venus_last_fault_str);
+                    tx_enqueue_str(c, fline);
+                }
             }
         } else {
             tx_enqueue_str(c, "VENUS not linked\r\n");
