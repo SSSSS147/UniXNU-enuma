@@ -74,9 +74,11 @@ static void test_loc_position_and_redaction(void) {
     wr_f64(tmp8, 39.9042); off = put_tlv(sdu, off, 0x10u, tmp8, 8u);
     wr_f64(tmp8, 116.4074); off = put_tlv(sdu, off, 0x11u, tmp8, 8u);
     wr_f32(tmp8, 5.5f); off = put_tlv(sdu, off, 0x12u, tmp8, 4u);
-    wr_f32(tmp8, 42.0f); off = put_tlv(sdu, off, 0x16u, tmp8, 4u);
+    wr_f32(tmp8, 12.5f); off = put_tlv(sdu, off, 0x19u, tmp8, 4u);
+    wr_f32(tmp8, 42.0f); off = put_tlv(sdu, off, 0x1Au, tmp8, 4u);
     wr_f32(tmp8, 8.0f); off = put_tlv(sdu, off, 0x1Cu, tmp8, 4u);
-    wr_le64(tmp8, 1735450000123ULL); off = put_tlv(sdu, off, 0x1Eu, tmp8, 8u);
+    wr_f32(tmp8, 180.0f); off = put_tlv(sdu, off, 0x20u, tmp8, 4u);
+    wr_le64(tmp8, 1735450000123ULL); off = put_tlv(sdu, off, 0x25u, tmp8, 8u);
     uint8_t svs[1u + 3u * 2u] = { 3u, 1, 0, 2, 0, 3, 0 };
     off = put_tlv(sdu, off, 0x2Cu, svs, sizeof(svs));
     size_t total = finish_sdu(sdu, SDX55_QMI_TYPE_IND, 1u, SDX55_LOC_MSG_POS_REPORT_IND, off);
@@ -86,6 +88,8 @@ static void test_loc_position_and_redaction(void) {
     assert(sdx55_loc_decode_position_ind(sdu, total, &fix) == SDX55_LOC_OK);
     assert(fix.valid == 1u && fix.sv_used == 3u && fix.hacc_m == 5.5f);
     assert(fabs(fix.lat_deg - 39.9042) < 1e-6);
+    assert(fix.speed_mps == 12.5f && fix.alt_m == 42.0f && fix.heading_deg == 180.0f);
+    assert(fix.utc_ms == 1735450000123ULL);
 
     // Reject NaN / out-of-range coordinates.
     off = 7u;
@@ -147,6 +151,8 @@ static void test_loc_on_demand_fsm(void) {
     assert(sdx55_loc_fsm_on_reg_resp(&fsm, 0u, 1020u) == SDX55_LOC_ACT_SEND_OP_MODE);
     assert(sdx55_loc_fsm_on_op_mode_resp(&fsm, 0u, 1030u) == SDX55_LOC_ACT_SEND_INJ_TIME);
     assert(sdx55_loc_fsm_on_inj_time_resp(&fsm, 1040u) == SDX55_LOC_ACT_SEND_START);
+    assert(fsm.state == SDX55_LOC_STATE_STARTING && fsm.start_count == 0u);
+    sdx55_loc_fsm_on_start_resp(&fsm, 0u, 1050u);
     assert(fsm.state == SDX55_LOC_STATE_RUNNING && fsm.start_count == 1u);
 
     // Second acquire while running -> refcount increments, no extra START.
@@ -166,6 +172,9 @@ static void test_loc_on_demand_fsm(void) {
     assert(sdx55_loc_fsm_on_reg_resp(&fsm, 0u, 2010u) == SDX55_LOC_ACT_SEND_OP_MODE);
     assert(sdx55_loc_fsm_on_op_mode_resp(&fsm, 0u, 2020u) == SDX55_LOC_ACT_SEND_INJ_TIME);
     assert(sdx55_loc_fsm_on_inj_time_resp(&fsm, 2030u) == SDX55_LOC_ACT_SEND_START);
+    assert(fsm.state == SDX55_LOC_STATE_STARTING);
+    sdx55_loc_fsm_on_start_resp(&fsm, 0u, 2040u);
+    assert(fsm.state == SDX55_LOC_STATE_RUNNING);
 
     // TTL expiry without heartbeat -> forced lease release and immediate STOP.
     assert(sdx55_loc_fsm_tick(&fsm, 2000u + SDX55_LOC_LEASE_TTL_MS - 1u) == SDX55_LOC_ACT_NONE);
@@ -187,14 +196,38 @@ static void test_probe_redaction(void) {
     assert(sdx55_probe_decode_dms_rev(sdu, total, &sum) == SDX55_LOC_OK);
     assert(sum.dms_rev_ok == 1u && sum.dms_rev_len == strlen(fake_rev));
 
-    // DMS op mode = 0 (online) with QMI Result TLV 0x02 = SUCCESS.
-    uint8_t op = 0u;
+    // DMS op mode = 3 (offline) with QMI Result TLV 0x02 = SUCCESS + offline_reason + hw_restricted.
+    uint8_t op = 3u;
+    uint8_t off_rsn[2] = { 0x02u, 0x00u };
+    uint8_t hw_r = 1u;
     const uint8_t ok_res[4] = { 0u, 0u, 0u, 0u };
     off = put_tlv(sdu, 7u, 0x02u, ok_res, sizeof(ok_res));
     off = put_tlv(sdu, off, 0x01u, &op, 1u);
+    off = put_tlv(sdu, off, 0x10u, off_rsn, 2u);
+    off = put_tlv(sdu, off, 0x11u, &hw_r, 1u);
     total = finish_sdu(sdu, SDX55_QMI_TYPE_RESP, 2u, SDX55_DMS_MSG_GET_OP_MODE, off);
     assert(sdx55_probe_decode_dms_op_mode(sdu, total, &sum) == SDX55_LOC_OK);
-    assert(sum.dms_op_mode_valid == 1u && sum.dms_op_mode == 0u);
+    assert(sum.dms_op_mode_valid == 1u && sum.dms_op_mode == 3u &&
+           sum.dms_offline_reason == 2u && sum.dms_hw_restricted == 1u);
+
+    // Reject result TLV with non-zero result halfword and zero error halfword.
+    uint16_t perr = 0u;
+    const uint8_t bad_res[4] = { 1u, 0u, 0u, 0u };
+    off = put_tlv(sdu, 7u, 0x02u, bad_res, sizeof(bad_res));
+    total = finish_sdu(sdu, SDX55_QMI_TYPE_RESP, 9u, SDX55_DMS_MSG_GET_OP_MODE, off);
+    assert(sdx55_loc_parse_result_tlv(sdu, total, &perr) == SDX55_LOC_OK && perr == 1u);
+
+    // Reject missing DMS op_mode TLV 0x01.
+    off = put_tlv(sdu, 7u, 0x02u, ok_res, sizeof(ok_res));
+    total = finish_sdu(sdu, SDX55_QMI_TYPE_RESP, 10u, SDX55_DMS_MSG_GET_OP_MODE, off);
+    assert(sdx55_probe_decode_dms_op_mode(sdu, total, &sum) == SDX55_LOC_ERR_TRUNC);
+
+    // Reject non-1-byte DMS op_mode TLV 0x01.
+    const uint8_t bad_op[2] = { 0u, 0u };
+    off = put_tlv(sdu, 7u, 0x02u, ok_res, sizeof(ok_res));
+    off = put_tlv(sdu, off, 0x01u, bad_op, sizeof(bad_op));
+    total = finish_sdu(sdu, SDX55_QMI_TYPE_RESP, 11u, SDX55_DMS_MSG_GET_OP_MODE, off);
+    assert(sdx55_probe_decode_dms_op_mode(sdu, total, &sum) == SDX55_LOC_ERR_PARAM);
 
     // UIM card status: 1 card present.
     uint8_t uim[10] = { 0,0, 0,0, 0,0, 0,0, 1u, 1u };
@@ -219,6 +252,7 @@ static void test_probe_redaction(void) {
 
     char diag[160];
     assert(sdx55_probe_format_diag(&sum, diag, sizeof(diag)) > 0);
+    assert(strstr(diag, "off=0x0002/1") != NULL);
     assert(strstr(diag, "SECRET") == NULL);
     assert(strstr(diag, "IMEI") == NULL);
     assert(strstr(diag, "ICCID") == NULL);

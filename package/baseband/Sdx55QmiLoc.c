@@ -193,9 +193,9 @@ int sdx55_loc_encode_start(uint8_t *out, size_t cap, size_t *out_len,
     if (off == 0u) return SDX55_LOC_ERR_TRUNC;
     off = append_tlv(out, off, cap, 0x10u, rec, 4u);
     if (off == 0u) return SDX55_LOC_ERR_TRUNC;
-    off = append_tlv(out, off, cap, 0x11u, rep, 4u);
+    off = append_tlv(out, off, cap, 0x12u, rep, 4u);
     if (off == 0u) return SDX55_LOC_ERR_TRUNC;
-    off = append_tlv(out, off, cap, 0x12u, iv, 4u);
+    off = append_tlv(out, off, cap, 0x13u, iv, 4u);
     if (off == 0u) return SDX55_LOC_ERR_TRUNC;
     return finalize_qmi(out, off, SDX55_QMI_TYPE_REQ, txn, SDX55_LOC_MSG_START, out_len);
 }
@@ -231,8 +231,12 @@ int sdx55_loc_parse_result_tlv(const uint8_t *sdu, size_t len, uint16_t *out_err
         uint16_t l = rd_le16(sdu + off + 1u);
         off += 3u;
         if (off + l > end) return SDX55_LOC_ERR_TRUNC;
-        if (t == 0x02u && l >= 4u) {
+        if (t == 0x02u && l == 4u) {
+            uint16_t result = rd_le16(sdu + off);
             uint16_t err = rd_le16(sdu + off + 2u);
+            if (result != 0u && err == 0u) {
+                err = result;
+            }
             if (out_err) *out_err = err;
             return SDX55_LOC_OK;
         }
@@ -276,20 +280,20 @@ int sdx55_loc_decode_position_ind(const uint8_t *sdu, size_t len, struct sdx55_g
         case 0x12u:
             if (l >= 4u) hacc = rd_f32(v);
             break;
-        case 0x16u:
-        case 0x17u:
-            if (l >= 4u) alt = rd_f32(v);
-            break;
-        case 0x18u:
+        case 0x19u:
             if (l >= 4u) speed = rd_f32(v);
             break;
         case 0x1Au:
-            if (l >= 4u) heading = rd_f32(v);
+        case 0x1Bu:
+            if (l >= 4u) alt = rd_f32(v);
             break;
         case 0x1Cu:
             if (l >= 4u) vacc = rd_f32(v);
             break;
-        case 0x1Eu:
+        case 0x20u:
+            if (l >= 4u) heading = rd_f32(v);
+            break;
+        case 0x25u:
             if (l >= 8u) utc_ms = rd_le64(v);
             break;
         case 0x23u:
@@ -521,9 +525,20 @@ enum sdx55_loc_action sdx55_loc_fsm_on_inj_time_resp(struct sdx55_loc_fsm *fsm, 
         fsm->state = SDX55_LOC_STATE_OFF;
         return SDX55_LOC_ACT_NONE;
     }
+    /* Stay in STARTING until QMI_LOC_START response confirms success. */
+    return SDX55_LOC_ACT_SEND_START;
+}
+
+void sdx55_loc_fsm_on_start_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms)
+{
+    (void)now_ms;
+    if (!fsm || fsm->state != SDX55_LOC_STATE_STARTING) return;
+    if (qmi_err != 0u || fsm->lease_count == 0u || !fsm->display_on) {
+        fsm->state = SDX55_LOC_STATE_OFF;
+        return;
+    }
     fsm->state = SDX55_LOC_STATE_RUNNING;
     fsm->start_count++;
-    return SDX55_LOC_ACT_SEND_START;
 }
 
 void sdx55_loc_fsm_on_fix(struct sdx55_loc_fsm *fsm, uint64_t now_ms)
@@ -629,18 +644,32 @@ int sdx55_probe_decode_dms_op_mode(const uint8_t *sdu, size_t len, struct sdx55_
     if (sdx55_loc_parse_result_tlv(sdu, len, &qmi_err) != SDX55_LOC_OK || qmi_err != 0u) {
         return SDX55_LOC_ERR_PARAM;
     }
+    int has_mode = 0;
+    uint8_t mode_val = 0u;
+    uint16_t off_reason = 0u;
+    uint8_t hw_restr = 0u;
     size_t off = 7u;
     while (off + 3u <= end) {
         uint8_t t = sdu[off];
         uint16_t l = rd_le16(sdu + off + 1u);
         off += 3u;
         if (off + l > end) return SDX55_LOC_ERR_TRUNC;
-        if (t == 0x01u && l >= 1u) {
-            sum->dms_op_mode_valid = 1u;
-            sum->dms_op_mode = sdu[off];
+        if (t == 0x01u) {
+            if (l != 1u) return SDX55_LOC_ERR_PARAM;
+            has_mode = 1;
+            mode_val = sdu[off];
+        } else if (t == 0x10u && l == 2u) {
+            off_reason = rd_le16(sdu + off);
+        } else if (t == 0x11u && l == 1u) {
+            hw_restr = sdu[off];
         }
         off += l;
     }
+    if (!has_mode) return SDX55_LOC_ERR_TRUNC;
+    sum->dms_op_mode_valid = 1u;
+    sum->dms_op_mode = mode_val;
+    sum->dms_offline_reason = off_reason;
+    sum->dms_hw_restricted = hw_restr;
     return SDX55_LOC_OK;
 }
 
@@ -724,6 +753,8 @@ int sdx55_probe_format_diag(const struct sdx55_probe_summary *sum, char *out, si
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, sum->dms_rev_len);
     off = append_cstr(out, off, cap, " op="); off = append_u32(out, off, cap, sum->dms_op_mode_valid);
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->dms_op_mode);
+    off = append_cstr(out, off, cap, " off=0x"); off = append_hex16(out, off, cap, sum->dms_offline_reason);
+    off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->dms_hw_restricted);
     off = append_cstr(out, off, cap, " set_op="); off = append_u32(out, off, cap, sum->dms_set_op_resp);
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->dms_set_op_err);
     off = append_cstr(out, off, cap, " sim="); off = append_u32(out, off, cap, sum->uim_status_valid);

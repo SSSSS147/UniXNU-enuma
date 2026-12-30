@@ -1294,32 +1294,6 @@ static void bb_qrtr_del_client(uint32_t local_port)
     }
 }
 
-static void bb_qrtr_announce_rmtfs(void)
-{
-    if (!g_rmtfs_inited) return;
-    uint8_t ctrl[SDX55_QRTR_CTRL_PKT_SIZE];
-    memset(ctrl, 0, sizeof(ctrl));
-    const uint32_t cmd = SDX55_QRTR_TYPE_NEW_SERVER;
-    const uint32_t svc = SDX55_RMTFS_SERVICE_ID;
-    const uint32_t vi  = (SDX55_RMTFS_SERVICE_INSTANCE << 8) | SDX55_RMTFS_SERVICE_VERSION;
-    const uint32_t nd  = ENUMA_BB_QRTR_LOCAL_NODE;
-    const uint32_t pt  = SDX55_RMTFS_LOCAL_PORT;
-    memcpy(ctrl + 0u,  &cmd, 4u);
-    memcpy(ctrl + 4u,  &svc, 4u);
-    memcpy(ctrl + 8u,  &vi,  4u);
-    memcpy(ctrl + 12u, &nd,  4u);
-    memcpy(ctrl + 16u, &pt,  4u);
-    size_t pkt_len = 0u;
-    if (sdx55_qrtr_encode_v2(g_bb_tx_buf, sizeof(g_bb_tx_buf), &pkt_len,
-                             SDX55_QRTR_TYPE_NEW_SERVER,
-                             ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
-                             0xFFFFFFFFu, SDX55_QRTR_PORT_CTRL,
-                             ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-        int rc = bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
-        __atomic_store_n(&g_rmtfs_ann_rc, rc, __ATOMIC_RELEASE);
-    }
-}
-
 static void bb_qrtr_send_lookups(void)
 {
     static const uint32_t k_svcs[] = {
@@ -1448,20 +1422,24 @@ static int bb_ip_hw0_on_qmap_ip(void *, uint32_t mux_id, const uint8_t *ip_pkt,
     return SDX55_OK;
 }
 
-static void bb_send_dms_set_online(void)
+static void bb_send_dms_set_op_mode(uint8_t mode)
 {
     if (!g_dms_srv.active) return;
     uint8_t sdu[16];
     size_t slen = 0u;
     uint16_t txn = g_probe_txn++;
     if (g_probe_txn == 0u) g_probe_txn = 10u;
-    if (sdx55_probe_encode_dms_set_op_mode(sdu, sizeof(sdu), &slen, txn,
-                                           SDX55_DMS_OP_MODE_ONLINE) == SDX55_LOC_OK) {
+    if (sdx55_probe_encode_dms_set_op_mode(sdu, sizeof(sdu), &slen, txn, mode) == SDX55_LOC_OK) {
         if (bb_qrtr_send_rc(SDX55_PROBE_PORT_DMS, g_dms_srv.node, g_dms_srv.port,
                             sdu, static_cast<uint32_t>(slen)) == SDX55_OK) {
             g_probe_sum.dms_set_op_sent = 1u;
         }
     }
+}
+
+static void bb_send_dms_set_online(void)
+{
+    bb_send_dms_set_op_mode(SDX55_DMS_OP_MODE_ONLINE);
 }
 
 static void bb_refresh_dms_nas_probe(void)
@@ -1544,7 +1522,7 @@ static void bb_qrtr_send_hello_and_sync(void)
                              ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
         (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, hello_len);
     }
-    bb_qrtr_announce_rmtfs();
+    // Phase 5: apps.mbn owns QMI RMTFS (0x0E) locally; skip duplicate host advertisement.
     bb_qrtr_send_lookups();
 }
 
@@ -1957,8 +1935,12 @@ static void baseband_worker(void *, wait_result_t)
             }
             bb_loc_exec_action(sdx55_loc_fsm_tick(&g_loc_fsm, now_ms));
         }
-        if (__atomic_exchange_n(&g_bb_online_req, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            bb_send_dms_set_online();
+        uint32_t op_req = __atomic_exchange_n(&g_bb_online_req, 0u, __ATOMIC_ACQ_REL);
+        if (op_req == 1u) {
+            bb_send_dms_set_op_mode(SDX55_DMS_OP_MODE_ONLINE);
+            did_work = true;
+        } else if (op_req == 2u) {
+            bb_send_dms_set_op_mode(1u /* LOW_POWER */);
             did_work = true;
         }
         // Re-announce QRTR HELLO + RMTFS + lookups every 5s (up to 6x) until services appear.
@@ -2130,6 +2112,8 @@ static void baseband_worker(void *, wait_result_t)
                                 bb_loc_exec_action(sdx55_loc_fsm_on_op_mode_resp(&g_loc_fsm, qmi_err, now_ms));
                             } else if (msg_id == SDX55_LOC_MSG_INJECT_UTC_TIME) {
                                 bb_loc_exec_action(sdx55_loc_fsm_on_inj_time_resp(&g_loc_fsm, now_ms));
+                            } else if (msg_id == SDX55_LOC_MSG_START) {
+                                sdx55_loc_fsm_on_start_resp(&g_loc_fsm, qmi_err, now_ms);
                             }
                         }
                     } else if (qtype == SDX55_QMI_TYPE_IND) {
@@ -2216,13 +2200,25 @@ extern "C" int coachz_modem_data_send(uint32_t mux, const uint8_t *ip, uint32_t 
     return -1;
 }
 
-extern "C" int enuma_baseband_set_online(void)
+extern "C" int enuma_baseband_request_op_mode(uint8_t mode)
 {
     if (__atomic_load_n(&g_bb_qrtr_active, __ATOMIC_ACQUIRE) == 0u || !g_dms_srv.active) {
         return -1;
     }
-    __atomic_store_n(&g_bb_online_req, 1u, __ATOMIC_RELEASE);
-    return 0;
+    if (mode == 0u) {
+        __atomic_store_n(&g_bb_online_req, 1u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (mode == 1u) {
+        __atomic_store_n(&g_bb_online_req, 2u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return -1;
+}
+
+extern "C" int enuma_baseband_set_online(void)
+{
+    return enuma_baseband_request_op_mode(SDX55_DMS_OP_MODE_ONLINE);
 }
 
 extern "C" int enuma_baseband_get_data_line(char *out, size_t cap)

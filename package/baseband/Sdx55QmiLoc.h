@@ -132,7 +132,9 @@ struct sdx55_probe_summary {
     uint32_t dms_rev_ok;
     uint32_t dms_rev_len;       // length only, never raw strings if sensitive
     uint32_t dms_op_mode_valid;
-    uint8_t  dms_op_mode;       // 0=online, 1=LPM, etc.
+    uint8_t  dms_op_mode;       // 0=online, 1=LPM, 3=offline, 5=shutting_down, etc.
+    uint16_t dms_offline_reason;
+    uint8_t  dms_hw_restricted;
     uint32_t dms_set_op_sent;
     uint32_t dms_set_op_resp;
     uint16_t dms_set_op_err;
@@ -174,6 +176,7 @@ enum sdx55_loc_action sdx55_loc_fsm_tick(struct sdx55_loc_fsm *fsm, uint64_t now
 enum sdx55_loc_action sdx55_loc_fsm_on_reg_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms);
 enum sdx55_loc_action sdx55_loc_fsm_on_op_mode_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms);
 enum sdx55_loc_action sdx55_loc_fsm_on_inj_time_resp(struct sdx55_loc_fsm *fsm, uint64_t now_ms);
+void sdx55_loc_fsm_on_start_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms);
 void sdx55_loc_fsm_on_fix(struct sdx55_loc_fsm *fsm, uint64_t now_ms);
 
 // Redacted diagnostic formatter (NEVER prints raw latitude/longitude).

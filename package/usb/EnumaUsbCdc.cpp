@@ -150,6 +150,7 @@ extern "C" int enuma_baseband_get_data_line(char *out, size_t cap) __attribute__
 extern "C" int enuma_baseband_get_snap_lines(char *out, size_t cap) __attribute__((weak_import));
 extern "C" void enuma_gpu_get_purge_stats(uint64_t out[5]) __attribute__((weak_import));
 extern "C" int enuma_baseband_set_online(void) __attribute__((weak_import));
+extern "C" int enuma_baseband_request_op_mode(uint8_t mode) __attribute__((weak_import));
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
 extern "C" void enuma_aks_get_diag(uint32_t out[6]) __attribute__((weak_import));
@@ -3136,7 +3137,7 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
             tx_enqueue_str(c, "AKS unavail\r\n");
         }
         tx_enqueue_str(c, "=== END AKS ===\r\n");
-    } else if (strcmp(cmd, "bb") == 0 || strcmp(cmd, "bb online") == 0) {
+    } else if (strcmp(cmd, "bb") == 0 || strcmp(cmd, "bb online") == 0 || strcmp(cmd, "bb lpm") == 0) {
         char line[192];
         if (strcmp(cmd, "bb online") == 0) {
             if (&enuma_baseband_set_online) {
@@ -3145,6 +3146,14 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                 tx_enqueue_str(c, line);
             } else {
                 tx_enqueue_str(c, "BB_CMD online unavail\r\n");
+            }
+        } else if (strcmp(cmd, "bb lpm") == 0) {
+            if (&enuma_baseband_request_op_mode) {
+                int rc = enuma_baseband_request_op_mode(1u);
+                snprintf(line, sizeof(line), "BB_CMD lpm rc=%d\r\n", rc);
+                tx_enqueue_str(c, line);
+            } else {
+                tx_enqueue_str(c, "BB_CMD lpm unavail\r\n");
             }
         }
         if (&enuma_baseband_diag) {

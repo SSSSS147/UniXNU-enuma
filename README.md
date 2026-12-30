@@ -30,7 +30,7 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 | Power / Battery | `device-verified` | Native `AppleSmartBattery` + `PerfPowerServices`, PM8150B PD PHY, thermal/CPUfreq governor, auto-lock/wake |
 | Camera | `device-verified` (Ph 1/2/C5–C7) | PM8008 + CCI real IDs (OV8856 front / OV50C40 rear), front RAW10 live capture, `enuma-camerad` CMIOExtension (`420f` BT.601, zero green tint) |
 | App Store / iCloud | `device-verified` | FairPlay `auto_enroll` + EL1 preemption-guarded HW AES pager (`2.28–2.36 µs/pg`) + `passd` hook |
-| Cellular (SDX55M 5G) | `device-verified` (opt-in) | Opt-in (`enuma-baseband=0`), Sahara RO EFS (`mdm1m9kefs1/2/3`) keep-alive `AMSS M0 >= 142s`, `QRTR v2`, 9/9 QMI services, `IP_HW0`, `GNSS st=3 RUNNING` verified on device |
+| Cellular (SDX55M 5G) | `device-verified` (opt-in) | Opt-in (`enuma-baseband=0`), Sahara RO EFS (`mdm1m9kefs1/2/3`) keep-alive `AMSS M0`, `QRTR v2`, 9/9 QMI services, `IP_HW0`, `libqmi`-aligned `QMI LOC` (`tx=9 rx=14/6`) verified on device |
 
 ## Repository Structure
 - `UniXNU-enuma` (this repo) — board config, XNU patches, drivers, `buildkit` profile, CI
@@ -77,5 +77,6 @@ fastboot -s <serial> boot out/current/bootimg-0.bin
 - [`docs/4k-perf-proving-ground-wave1-20261230-observation.md`](docs/4k-perf-proving-ground-wave1-20261230-observation.md) — 2026-12-30 `#64` Wave 1 profiler, 32 KiB kernel stack, DDR hold, Venus probe civac, Wi-Fi 564 & `#23` sync observation log
 - [`docs/baseband-sdx55m-phase3-20261230-observation.md`](docs/baseband-sdx55m-phase3-20261230-observation.md) — 2026-12-30 `#23` SDX55M Phase 3 CB7 coherent DMA, `IPCR` split ERs, `IP_HW0`, 9/9 QMI & `st=0xffffffff` Codex review observation log
 - [`docs/baseband-sdx55m-phase4-20261230-observation.md`](docs/baseband-sdx55m-phase4-20261230-observation.md) — 2026-12-30 `#23` SDX55M Phase 4 concurrency fixes, dual deep review root-cause proof (`IMGEFS- DUMMY` + `mhi_core_flush_ctx`), Sahara RO EFS `AMSS M0 >= 142s` keep-alive & `GNSS st=3 RUNNING`
+- [`docs/baseband-sdx55m-phase5-20261230-observation.md`](docs/baseband-sdx55m-phase5-20261230-observation.md) — 2026-12-30 `#23` SDX55M Phase 5 `libqmi` LOC/DMS TLV alignment, strict `START` response gating, `off=0x0000/0`, `bb lpm`/`online` & redundant RMTFS `0x0E` removal
 - [`docs/4k-perf-proving-ground-wave6-20261230-observation.md`](docs/4k-perf-proving-ground-wave6-20261230-observation.md) — 2026-12-30 Wave 6 `.mtlb` whitelist, `NativeMetal` `vertexAttributes` + `std::deque` async pool, `enuma_gpu_jetsam_reclaim()`, and `UT` Prime borrow / `ticks->ns` fix observation log
 - [`docs/4k-perf-proving-ground-wave65-20261230-observation.md`](docs/4k-perf-proving-ground-wave65-20261230-observation.md) — 2026-12-30 Wave 6.5 lock-free Jetsam GPU reclaim fixes, `nmv2-stats-*` export, and `#64` closure (`Aweme` 96.9% AIR / 100% PSO) observation log
