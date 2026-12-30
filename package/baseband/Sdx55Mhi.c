@@ -198,6 +198,7 @@ static int mhi_ensure_m0(struct sdx55_mhi_modem *dev, uint32_t cur_st) {
     if (cur_st == SDX55_MHI_STATE_M0) return SDX55_OK;
     if (cur_st == SDX55_MHI_STATE_M1) {
         mhi_pulse_dev_wake(dev);
+        dev->m2_wr_cnt++;
         bar0_wr32(dev, dev->mhi_base + SDX55_MHI_CTRL_OFF,
                   (SDX55_MHI_STATE_M2 << SDX55_MHI_CTRL_STATE_SHIFT) & SDX55_MHI_CTRL_STATE_MASK);
     } else if (cur_st == SDX55_MHI_STATE_M2) {
@@ -211,7 +212,12 @@ static int mhi_ensure_m0(struct sdx55_mhi_modem *dev, uint32_t cur_st) {
     }
     for (unsigned i = 0u; i < 50u; ++i) {
         uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
-        if (mst == 0xFFFFFFFFu || (mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+        dev->last_mhi_status = mst;
+        if (mst == 0xFFFFFFFFu) {
+            dev->bar0_inaccessible = 1u;
+            return SDX55_ERR_IO;
+        }
+        if ((mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
             dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
             return SDX55_ERR_IO;
         }
@@ -222,12 +228,14 @@ static int mhi_ensure_m0(struct sdx55_mhi_modem *dev, uint32_t cur_st) {
         }
         delay_ms(dev, 1u);
     }
-    return SDX55_OK;
+    dev->m0_timeout_cnt++;
+    return SDX55_ERR_TIMEOUT;
 }
 
 /* Wrapper preserving unit-test expectations when ER0 reports M1 while mock BAR0 stays M0. */
 static void mhi_wake_from_m1(struct sdx55_mhi_modem *dev) {
     mhi_pulse_dev_wake(dev);
+    dev->m2_wr_cnt++;
     bar0_wr32(dev, dev->mhi_base + SDX55_MHI_CTRL_OFF,
               (SDX55_MHI_STATE_M2 << SDX55_MHI_CTRL_STATE_SHIFT) & SDX55_MHI_CTRL_STATE_MASK);
 }
@@ -1073,6 +1081,7 @@ static void mhi_drain_state_events(struct sdx55_mhi_modem *dev) {
             uint32_t st = (d0 >> 24) & 0xFFu;
             dev->mhi_state = (enum sdx55_mhi_state)st;
             if (st == SDX55_MHI_STATE_M1) {
+                dev->m1_ev_cnt++;
                 mhi_wake_from_m1(dev);
             }
         } else if (type == SDX55_MHI_TRE_TYPE_EE_CHG) {
@@ -1085,7 +1094,11 @@ void sdx55_mhi_poll_state(struct sdx55_mhi_modem *dev) {
     if (!dev || !dev->initialized) return;
     mhi_drain_state_events(dev);
     uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
-    if (mst == 0xFFFFFFFFu) return;
+    dev->last_mhi_status = mst;
+    if (mst == 0xFFFFFFFFu) {
+        dev->bar0_inaccessible = 1u;
+        return;
+    }
     if ((mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
         dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
         return;
@@ -1145,11 +1158,16 @@ int sdx55_mhi_send_chan(struct sdx55_mhi_modem *dev, uint32_t chan, const void *
     struct sdx55_mhi_ring *ring = &dev->chan_rings[chan];
     if (!ring->configured || !ring->started) return SDX55_ERR_STATE;
 
-    /* Proactively drain ER0 state changes and wake from M1 before ringing TX DB. */
+    /* Proactively drain ER0 state changes and wake from M1/M2/M3 before ringing TX DB. */
     mhi_drain_state_events(dev);
     {
         uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
-        if (mst == 0xFFFFFFFFu || (mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+        dev->last_mhi_status = mst;
+        if (mst == 0xFFFFFFFFu) {
+            dev->bar0_inaccessible = 1u;
+            return SDX55_ERR_IO;
+        }
+        if ((mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
             dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
             return SDX55_ERR_IO;
         }
@@ -1166,7 +1184,12 @@ int sdx55_mhi_send_chan(struct sdx55_mhi_modem *dev, uint32_t chan, const void *
     if ((ring->wp_idx + 1u) % ring->nelem == ring->rp_idx) {
         mhi_drain_state_events(dev);
         uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
-        if (mst == 0xFFFFFFFFu || (mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+        dev->last_mhi_status = mst;
+        if (mst == 0xFFFFFFFFu) {
+            dev->bar0_inaccessible = 1u;
+            return SDX55_ERR_IO;
+        }
+        if ((mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
             dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
             return SDX55_ERR_IO;
         }

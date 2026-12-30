@@ -147,6 +147,7 @@ extern "C" volatile uint32_t enuma_baseband_bhi_diag[8] __attribute__((weak_impo
 extern "C" volatile uint32_t enuma_baseband_mhi_diag[8] __attribute__((weak_import));
 extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_baseband_get_data_line(char *out, size_t cap) __attribute__((weak_import));
+extern "C" int enuma_baseband_get_snap_lines(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_baseband_set_online(void) __attribute__((weak_import));
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
@@ -3175,6 +3176,12 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
             if (&enuma_baseband_get_data_line && enuma_baseband_get_data_line(line, sizeof(line)) > 0) {
                 tx_enqueue_str(c, line);
                 tx_enqueue_str(c, "\r\n");
+            }
+            if (&enuma_baseband_get_snap_lines) {
+                char snap_buf[640];
+                if (enuma_baseband_get_snap_lines(snap_buf, sizeof(snap_buf)) > 0) {
+                    tx_enqueue_str(c, snap_buf);
+                }
             }
             if (&enuma_baseband_get_probe_line && enuma_baseband_get_probe_line(line, sizeof(line)) > 0) {
                 tx_enqueue_str(c, line);

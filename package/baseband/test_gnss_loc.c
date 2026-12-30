@@ -187,9 +187,11 @@ static void test_probe_redaction(void) {
     assert(sdx55_probe_decode_dms_rev(sdu, total, &sum) == SDX55_LOC_OK);
     assert(sum.dms_rev_ok == 1u && sum.dms_rev_len == strlen(fake_rev));
 
-    // DMS op mode = 0 (online).
+    // DMS op mode = 0 (online) with QMI Result TLV 0x02 = SUCCESS.
     uint8_t op = 0u;
-    off = put_tlv(sdu, 7u, 0x01u, &op, 1u);
+    const uint8_t ok_res[4] = { 0u, 0u, 0u, 0u };
+    off = put_tlv(sdu, 7u, 0x02u, ok_res, sizeof(ok_res));
+    off = put_tlv(sdu, off, 0x01u, &op, 1u);
     total = finish_sdu(sdu, SDX55_QMI_TYPE_RESP, 2u, SDX55_DMS_MSG_GET_OP_MODE, off);
     assert(sdx55_probe_decode_dms_op_mode(sdu, total, &sum) == SDX55_LOC_OK);
     assert(sum.dms_op_mode_valid == 1u && sum.dms_op_mode == 0u);

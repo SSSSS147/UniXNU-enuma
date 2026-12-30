@@ -279,6 +279,10 @@ static_assert(sizeof(struct sdx55_mhi_ev_ctxt) == 44, "sdx55_mhi_ev_ctxt must be
 static_assert(sizeof(struct sdx55_mhi_cmd_ctxt) == 44, "sdx55_mhi_cmd_ctxt must be 44 bytes");
 #else
 _Static_assert(sizeof(struct sdx55_mhi_chan_ctxt) == 44, "sdx55_mhi_chan_ctxt must be 44 bytes");
+_Static_assert(offsetof(struct sdx55_mhi_chan_ctxt, rbase) == 0x0Cu, "chan_ctxt.rbase offset");
+_Static_assert(offsetof(struct sdx55_mhi_chan_ctxt, rlen) == 0x14u, "chan_ctxt.rlen offset");
+_Static_assert(offsetof(struct sdx55_mhi_chan_ctxt, rp) == 0x1Cu, "chan_ctxt.rp offset");
+_Static_assert(offsetof(struct sdx55_mhi_chan_ctxt, wp) == 0x24u, "chan_ctxt.wp offset");
 _Static_assert(sizeof(struct sdx55_mhi_ev_ctxt) == 44, "sdx55_mhi_ev_ctxt must be 44 bytes");
 _Static_assert(sizeof(struct sdx55_mhi_cmd_ctxt) == 44, "sdx55_mhi_cmd_ctxt must be 44 bytes");
 #endif
@@ -379,6 +383,11 @@ struct sdx55_mhi_modem {
     uint32_t tx_packets;
     uint32_t qmap_rx_packets;
     uint32_t qmap_tx_packets;
+    uint32_t bar0_inaccessible;
+    uint32_t last_mhi_status;
+    uint32_t m1_ev_cnt;
+    uint32_t m2_wr_cnt;
+    uint32_t m0_timeout_cnt;
 };
 
 // MHI initialization, BHI & Sahara.

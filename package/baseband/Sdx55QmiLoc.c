@@ -622,7 +622,13 @@ int sdx55_probe_decode_dms_op_mode(const uint8_t *sdu, size_t len, struct sdx55_
     uint16_t msg_id = 0u;
     size_t end = 0u;
     int rc = parse_qmi_sdu_bounds(sdu, len, &msg_id, &end);
-    if (rc != SDX55_LOC_OK || msg_id != SDX55_DMS_MSG_GET_OP_MODE) return SDX55_LOC_ERR_PARAM;
+    if (rc != SDX55_LOC_OK || sdu[0] != SDX55_QMI_TYPE_RESP || msg_id != SDX55_DMS_MSG_GET_OP_MODE) {
+        return SDX55_LOC_ERR_PARAM;
+    }
+    uint16_t qmi_err = 0xFFFFu;
+    if (sdx55_loc_parse_result_tlv(sdu, len, &qmi_err) != SDX55_LOC_OK || qmi_err != 0u) {
+        return SDX55_LOC_ERR_PARAM;
+    }
     size_t off = 7u;
     while (off + 3u <= end) {
         uint8_t t = sdu[off];

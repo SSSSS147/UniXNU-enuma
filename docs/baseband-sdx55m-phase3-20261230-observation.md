@@ -54,7 +54,38 @@ Following the 3+2 escalation discipline (3 regular rounds + 2 `Gemini Neon (High
   3. Print raw 64-bit `ch_c[20]` `rbase`/`rlen`/`rp`/`wp` with bounds/alignment validation (the printed `889125376` / `0x34fefa00` is a truncated unsigned delta without upper-bound check).
   4. Capture a timestamped first-error snapshot (BAR0 status, EP cfg VID/CMD/BAR0, RC ELBI link bits, PARF LTSSM, `MDM2AP_STATUS`/`ERRFATAL` GPIOs, EP/RC Link Control & L1SS readback, `ER4` completion & `ER2` RX indices) before attributing the drop to ASPM vs. AMSS reset/shutdown.
 
+## v8 & v9 Codex-Guided Diagnostics & Timeline Verification
+
+Following two read-only `codex exec` reviews, we implemented:
+1. Separated `BAR0 == 0xFFFFFFFF` (`bar0_inaccessible=1`) from real `MHI SYSERR` (never collapsing both into `mst=255`).
+2. Propagated `bb_qrtr_send_rc()` errors (`set_op_sent` and `g_loc_fsm.tx_cnt` only advance on `SDX55_OK`).
+3. Fixed `mhi_ensure_m0()` false success on 50 ms timeout (`SDX55_ERR_TIMEOUT` instead of `SDX55_OK`).
+4. Added compile-time `offsetof` assertions for `struct sdx55_mhi_chan_ctxt` (`rbase=0x0c`, `rlen=0x14`, `rp=0x1c`, `wp=0x24`, `size=44`).
+5. Validated `SDX55_QMI_TYPE_RESP` + `Result TLV 0x02 == 0` before setting `dms_op_mode_valid = 1`.
+6. Announced RMTFS only when `g_rmtfs_inited` is true and tracked `rmt_lkp_cnt`/`rmt_ann_rc`.
+7. Added timestamped `BB_SNAP_OK` / `BB_SNAP_ERR` snapshots including raw 64-bit `ch_c[20]` fields, `AP2MDM_STATUS` (GPIO 56), `m1`/`m2@ts`/`m0to`, `dmst`, and `rmt`.
+
+### Real-Hardware Timeline Results (`enuma-bb=1`)
+
+- **v8 (idle, no `bb online` / `gnss start`)**:
+  - `BB_SNAP_OK  trig=0 t=41471 st=0x201 ctrl=0x200 vid=0x30617cb cmd=0x100406 bar=0x64300004 elbi=0x11401 ltssm=0x111 g_st=1 g_ef=0 l1ss=0x0 rbase=0xb0106000 rlen=0x400 rp=0x400000001 wp=0xb0106080`
+  - `BB_SNAP_ERR trig=1 t=57716 st=0xffffffff vid=0xffffffff elbi=0x5101 ltssm=0x905 g_st=0 g_ef=0`
+- **v9 Attempt 2 (completely idle)**:
+  - `BB_SNAP_OK  trig=0 t=41552 st=0x201 ... g_st=1 g_ef=0 ap2m=0x3c0/3 ... m1=0 m2=0@0 m0to=0 dmst=0     rmt=0/0`
+  - `BB_SNAP_ERR trig=1 t=57784 st=0xffffffff ... g_st=0 g_ef=0 ap2m=0x3c0/3 ... m1=0 m2=0@0 m0to=0 dmst=41669 rmt=0/0`
+  - `QMI_PROBE dms_rev=1/75 op=1/5 set_op=0/0 sim=1/0/2 nas_reg=1/2/0 rssi=1/-128`
+- **v9 Attempt 3 (early `bb online` + `gnss start` inside the live window at `t=52.6s`)**:
+  - At `t=52.6s`: `st=0x201 bar0_bad=0 last_tx=0 sw20=21/22` — `ER4` `TX_COMP` advanced `sw_rp` (`19 -> 21 -> 22`, proving SDX55M consumed the outbound TREs).
+  - Yet `dmst=41616` (`+115 ms` after `AMSS M0`) already reported valid `op=5 (SHUTTING_DOWN)`; no QMI response arrived (`rx=140`, `set_op=0/0`, `GNSS rx=0/0`).
+  - Clean power-down occurred at `t=55784` (`+14.28 s`): `g_st=0`, `g_ef=0`, `elbi=0x5101`, `ltssm=0x905`, `BAR0 -> 0xffffffff`.
+
+### Narrowed Root Cause & Next Investigation
+
+1. **Ruled out**: MHI `M1`/`M2` transitions (`m1=0 m2=0@0 m0to=0`), `AP2MDM_STATUS` drop (`ap2m=0x3c0/3` held high throughout), and outbound `IPCR_OUT` stall (`er=22/4 sw=22/23` confirms `TX_COMP` completion).
+2. **Confirmed**: SDX55M `AMSS` already reports `DMS_OP_MODE=5 (SHUTTING_DOWN)` within **115–117 ms** of entering `AMSS M0`, and completes clean shutdown ~14–16 s later (`MDM2AP_STATUS: 1->0`, `ERRFATAL=0`, `ELBI=0x5101`, `LTSSM=0x905`). Neither `bb online` nor `gnss start` prevents it.
+3. **Next**: Investigate why SDX55M boots straight into `DMS_OP_MODE=5` (empty RAM `RMTFS` / missing `NEW_LOOKUP(0x0E)` / `modemst` / `AP2MDM_ERRFATAL` / shutdown timer), and capture raw 44-byte `ch_c[20]` context at init vs. START to explain `rp=0x400000001`.
+
 ## Host Unit Tests
 
-- `test_baseband` (ASan+UBSan, `-Wall -Wextra -Werror`): 13/13 PASS (including Sahara retry FSM, QMAP encode/decode, `IP_HW0` ring backpressure, `ER0` `M1` `DEV_WAKE`, `NHWER=2`).
-- `test_gnss_loc` (ASan+UBSan, `-Wall -Wextra -Werror`): 6/6 PASS (including `WAIT_REG` 3s fallback and `DMS_SET_OP_MODE` encode/decode).
+- `test_baseband` (ASan+UBSan, `-Wall -Wextra -Werror`): 13/13 PASS (including Sahara retry FSM, QMAP encode/decode, `IP_HW0` ring backpressure, `ER0` `M1` `DEV_WAKE`, `NHWER=2`, `offsetof`).
+- `test_gnss_loc` (ASan+UBSan, `-Wall -Wextra -Werror`): 6/6 PASS (including `WAIT_REG` 3s fallback, `DMS_GET_OP_MODE` Result TLV validation, and `DMS_SET_OP_MODE` encode/decode).
