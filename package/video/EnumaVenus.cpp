@@ -683,8 +683,34 @@ static bool enable_video_pll0_and_mvs0_rcg(void *cc_va)
     return true;
 }
 
+static bool venus_prealloc_hfi_buf(void)
+{
+    if (g_hfi_buf) return true;
+    /* Prefer 1 MiB natively 1 MiB-aligned (256 contiguous 4 KiB pages) before boot fragmentation. */
+    g_hfi_buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
+        static_cast<mach_vm_size_t>(ENUMA_HFI_TOTAL_MEM_BYTES), 0x00000000FFF00000ULL);
+    if (g_hfi_buf && g_hfi_buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        g_hfi_buf->release();
+        g_hfi_buf = nullptr;
+    }
+    if (!g_hfi_buf) {
+        g_hfi_buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
+            static_cast<mach_vm_size_t>(0x00200000u), 0x00000000FFFFF000ULL);
+        if (g_hfi_buf && g_hfi_buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            g_hfi_buf->release();
+            g_hfi_buf = nullptr;
+        }
+    }
+    return g_hfi_buf != nullptr;
+}
+
 static void venus_bringup_worker(void *, wait_result_t)
 {
+    /* Pre-allocate contiguous HFI DMA buffer early before SpringBoard fragments 4 KiB pages. */
+    (void)venus_prealloc_hfi_buf();
+
     /* Wait until lockscreen is fully live so COM4 and boot are never impacted */
     if (&enuma_wait_lockscreen_flips) {
         enuma_wait_lockscreen_flips(15u, 180000u);
@@ -919,13 +945,8 @@ static void venus_bringup_worker(void *, wait_result_t)
               ENUMA_VIDC_GIC_INTID, irc, irq_rb, static_cast<unsigned long long>(irq_router));
     }
 
-    /* 5. Allocate 2 MiB physically contiguous so UC_REGION_ADDR is guaranteed 1 MiB-aligned */
-    constexpr size_t kHfiAllocBytes = 0x00200000u; /* 2 MiB */
-    g_hfi_buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
-        static_cast<mach_vm_size_t>(kHfiAllocBytes), 0x00000000FFFFF000ULL);
-    if (!g_hfi_buf || g_hfi_buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-        if (g_hfi_buf) { g_hfi_buf->release(); g_hfi_buf = nullptr; }
+    /* 5. Reuse early pre-allocated contiguous HFI DMA buffer (or allocate now as fallback). */
+    if (!venus_prealloc_hfi_buf()) {
         enuma_venus_diag[0] = 0xFFFFFFFFu;
         enuma_venus_diag[1] = static_cast<uint32_t>(-40);
         return;
@@ -936,10 +957,11 @@ static void venus_bringup_worker(void *, wait_result_t)
     uint64_t hfi_pa = (raw_pa + 0xFFFFFULL) & ~0xFFFFFULL;
     uint64_t align_off = hfi_pa - raw_pa;
     uint8_t *hfi_va = raw_va ? (raw_va + align_off) : nullptr;
-    if (!hfi_va || raw_pa == 0ULL || hfi_seg_len < kHfiAllocBytes ||
+    if (!hfi_va || raw_pa == 0ULL || hfi_seg_len < ENUMA_HFI_TOTAL_MEM_BYTES ||
+        align_off + ENUMA_HFI_TOTAL_MEM_BYTES > hfi_seg_len ||
         hfi_pa + ENUMA_HFI_UC_REGION_SIZE > 0xE0000000ULL) {
         enuma_venus_diag[0] = 0xFFFFFFFFu;
-        enuma_venus_diag[1] = static_cast<uint32_t>(-40);
+        enuma_venus_diag[1] = static_cast<uint32_t>(-44);
         IOLog("EnumaVenus: invalid HFI DMA raw=0x%llx aligned=0x%llx seg=%llu\n",
               static_cast<unsigned long long>(raw_pa),
               static_cast<unsigned long long>(hfi_pa),

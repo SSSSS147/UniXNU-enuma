@@ -552,7 +552,7 @@ static void cpufreq_worker(void *, wait_result_t)
         if (&enuma_ddr_bw_set_level != nullptr) {
             static uint64_t s_ddr_hold_until_ns = 0ULL;
             static uint32_t s_ddr_last_want = 0xFFFFFFFFu;
-            const bool ddr_burst = !screen_off && (boot_boost || full_boost || frame_activity || venus_playing);
+            const bool ddr_burst = !ui_ready || (!screen_off && (boot_boost || full_boost || frame_activity || venus_playing));
             const uint32_t ddr_want = enuma_ddr_bw_should_boost(
                 screen_off, bright_idle_drop, ddr_burst, now_ns, &s_ddr_hold_until_ns) ? 1u : 0u;
             if (ddr_want != s_ddr_last_want) {

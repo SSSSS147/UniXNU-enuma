@@ -187,7 +187,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "10325aa4fe7454563d24beaab65cfe26cc2c63c3100ae8c3df951abeb39a5286",
+          "sha256": "c6143aa432f1e6c8d94451b8f57191d765503e46059fa7c083c3708f4eb40110",
           "kind": "patched-source"
         },
         {
@@ -2932,7 +2932,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "10325aa4fe7454563d24beaab65cfe26cc2c63c3100ae8c3df951abeb39a5286",
+          "sha256": "c6143aa432f1e6c8d94451b8f57191d765503e46059fa7c083c3708f4eb40110",
           "kind": "patched-source"
         },
         {
@@ -3311,7 +3311,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "10325aa4fe7454563d24beaab65cfe26cc2c63c3100ae8c3df951abeb39a5286",
+          "sha256": "c6143aa432f1e6c8d94451b8f57191d765503e46059fa7c083c3708f4eb40110",
           "kind": "patched-source"
         },
         {
@@ -4889,7 +4889,7 @@
         {
           "path": "package/power/EnumaCpuFreq.cpp",
           "kind": "source",
-          "sha256": "67aad0ac6cf8cd70f4c51abc3de56dd83e17c85969c58bc0f6f58f14f0eeefd3"
+          "sha256": "846e1472be8ffa77dc94a7f88f9c5a32f929f9ab73860789cd0882e74e804f83"
         },
         {
           "path": "package/usb/Sm8250Dwc3.h",

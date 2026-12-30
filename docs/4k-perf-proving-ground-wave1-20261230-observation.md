@@ -41,3 +41,14 @@
 - Python 全量单测：`PYTHONPATH=../../buildkit python3 -m unittest discover -s scripts/tests -p "test_*.py"` → **`Ran 95 tests, OK (skipped=2)`**
 - 输入门禁：`PYTHONPATH=../../buildkit python3 -m bk check inputs --profile profiles/enuma/profile.json --deny-history` → **`PASS inputs (510 unique files, 0 failures, 0 historical dependencies)`**
 - 官方记录校验：`python3 ../../UniXNU/scripts/porting-record.py check --device .` → **`enuma: 14 structured areas checked`**
+
+## 2026-12-30 三方 App 实测补充修复与结果
+- **`COM4 snap` 混帧闪屏根因定位（已记入 `ISSUES.md #65`）**：在 B 站活跃期调用 `COM4 snap` 会翻转全局 `gEnumaSnapLinearHold=true` 并注入 `(1,1)` 触控唤醒，使 3 槽 swapchain 退化为线性旧帧与 UBWC 新帧混合轮转（物理屏幕在两张完整帧间闪烁，`DPU VIG0` 从 `0xca014000` 退至 `0xca000000`/`0xcc000000`）。后续硬要求：`COM4 snap` 必须完全只读、零干扰画面输出与输入逻辑，视觉取证改用外部 `OsmoAction5pro` 摄像头。
+- **Venus 硬解 `err=-40` 修复（2/2 次冷启实机通过）**：`venus_bringup_worker()` 原在 `enuma_wait_lockscreen_flips(15, 180000)` 之后（4 KiB 页已被碎片化）才申请 2 MiB 连续 HFI DMA；改为开机早期预分配 `g_hfi_buf`（优先 `1 MiB` 原生 1 MiB 对齐、失败回退 `2 MiB`）并区分 `-40`/`-44`。实机连续 2/2 次冷启输出：`VENUS st=3 err=0 fw=1974900 irq=3 hfi=ok smmu=0 ctrl=0x40000001 pas=0 ver=14:VIDEO.VPU.1.0-00099-PROD-1`，`DPU VIG0: addr=0xce014000`（UBWC 4.0 `+0x14000` 完整），`CRASH=2`。
+- **`mac_vfs.c` 热路径 `vn_getpath()` 优化（已重编上机验证）**：在 `enuma-sandbox-metal-cache.patch` 中为 `vn_getpath()` 增加 O(1) `vp->v_name` 快速白名单过滤，`BM FLIP_1` 从 `86.3s (+44.4s)` 缩短至 `82.9s (+44.0s)`，`BM SpringBoard` 从 `68.5s` 缩短至 `65.4s`。
+- **开机期 `!ui_ready` DDR 带宽保护（代码已落盘，待下轮构建验证）**：排查发现 `PROF_DDR boost_votes=8 active=0` 在开机未进桌面（`!ui_ready`）期间误将 `MC0`/`SH0` 降至 `0x0400` 且清零 ACV。已在 `EnumaCpuFreq.cpp` 强制 `!ui_ready` 保持高带宽，并将 `EnumaGpuStage1.cpp` 低功耗档调整为安全中低档 `0x1000u` + 保持 `acv=0x8u`。
+- **B 站 HD（`pid=348`，Venus 修复前软解基线）与桌面**：
+  - 桌面翻页：`avg=99.6 fps`, `p50=8.33 ms`, `p95=17.15 ms`, `p99=22.14 ms`, `>33.3ms=0`（另一段稳态 `avg=120.6 fps, p50=8.32 ms, >33.3ms=0`）；
+  - B 站活跃期：`IMP=108.1 MiB`, `BO=16.8 MiB`, `GPU lvl=6..7 busy=93%..99.9%`, `GPU_REC n=0`, `BO_METH free=520,074 µs (321次, 均值 1.62 ms/次)`, `PROF_WIFI scan_throttled=125 scan_air=1`, `PROF_DDR boost_votes=29->75`, `PROF_UFS async_r=744k async_w=112k pk=31 err=0 sense=0x0`。
+  - 触控坐标勘误：`enuma_touch_inject_point(x_px, y_px)` 输入范围为 `X=0..2559, Y=0..1599`（对应竖屏宽/高比例缩放）。
+

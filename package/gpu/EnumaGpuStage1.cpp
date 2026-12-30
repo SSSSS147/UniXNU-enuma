@@ -415,9 +415,9 @@ static bool enuma_rpmh_send_ddr_vote(uint32_t mc0, uint32_t sh0, uint32_t acv, b
         rsc.release();
         return false;
     }
-    const uint32_t bw_val = high ? 0x3fffu : 0x0400u;
+    const uint32_t bw_val = high ? 0x3fffu : 0x1000u;
     const uint32_t top = (1u << 30) | (1u << 29) | (bw_val << 14) | bw_val;
-    const uint32_t acv_val = (1u << 30) | (1u << 29) | (high ? 0x8u : 0x0u);
+    const uint32_t acv_val = (1u << 30) | (1u << 29) | 0x8u;
     const uint32_t addrs[3] = {mc0, sh0, acv};
     const uint32_t datas[3] = {top, top, acv_val};
 
