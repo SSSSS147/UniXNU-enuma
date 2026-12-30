@@ -46,7 +46,20 @@
 - **`COM4 snap` 混帧闪屏根因定位（已记入 `ISSUES.md #65`）**：在 B 站活跃期调用 `COM4 snap` 会翻转全局 `gEnumaSnapLinearHold=true` 并注入 `(1,1)` 触控唤醒，使 3 槽 swapchain 退化为线性旧帧与 UBWC 新帧混合轮转（物理屏幕在两张完整帧间闪烁，`DPU VIG0` 从 `0xca014000` 退至 `0xca000000`/`0xcc000000`）。后续硬要求：`COM4 snap` 必须完全只读、零干扰画面输出与输入逻辑，视觉取证改用外部 `OsmoAction5pro` 摄像头。
 - **Venus 硬解 `err=-40` 修复（2/2 次冷启实机通过）**：`venus_bringup_worker()` 原在 `enuma_wait_lockscreen_flips(15, 180000)` 之后（4 KiB 页已被碎片化）才申请 2 MiB 连续 HFI DMA；改为开机早期预分配 `g_hfi_buf`（优先 `1 MiB` 原生 1 MiB 对齐、失败回退 `2 MiB`）并区分 `-40`/`-44`。实机连续 2/2 次冷启输出：`VENUS st=3 err=0 fw=1974900 irq=3 hfi=ok smmu=0 ctrl=0x40000001 pas=0 ver=14:VIDEO.VPU.1.0-00099-PROD-1`，`DPU VIG0: addr=0xce014000`（UBWC 4.0 `+0x14000` 完整），`CRASH=2`。
 - **`mac_vfs.c` 热路径 `vn_getpath()` 优化（已重编上机验证）**：在 `enuma-sandbox-metal-cache.patch` 中为 `vn_getpath()` 增加 O(1) `vp->v_name` 快速白名单过滤，`BM FLIP_1` 从 `86.3s (+44.4s)` 缩短至 `82.9s (+44.0s)`，`BM SpringBoard` 从 `68.5s` 缩短至 `65.4s`。
-- **开机期 `!ui_ready` DDR 带宽保护（代码已落盘，待下轮构建验证）**：排查发现 `PROF_DDR boost_votes=8 active=0` 在开机未进桌面（`!ui_ready`）期间误将 `MC0`/`SH0` 降至 `0x0400` 且清零 ACV。已在 `EnumaCpuFreq.cpp` 强制 `!ui_ready` 保持高带宽，并将 `EnumaGpuStage1.cpp` 低功耗档调整为安全中低档 `0x1000u` + 保持 `acv=0x8u`。
+- **开机期 `!ui_ready` DDR 带宽保护（已上机验证）**：排查发现 `PROF_DDR boost_votes=8 active=0` 在开机未进桌面（`!ui_ready`）期间误将 `MC0`/`SH0` 降至 `0x0400` 且清零 ACV。已在 `EnumaCpuFreq.cpp` 强制 `!ui_ready` 保持高带宽，并将 `EnumaGpuStage1.cpp` 低功耗档调整为安全中低档 `0x1000u` + 保持 `acv=0x8u`。
+- **开机时间回退根因修复（已实机回归正常）**：
+  - **根因**：`profiles/enuma/ubc-object.py` 将 `CS_NATIVE4K_UNCACHED` 从 `32 MiB` 抬高至 `256 MiB` 后，52 个 `dyld_shared_cache` subcache（每个 ~50–100 MiB）全部退出 8 核并行 `cs_native4k_pass`（退化为 `blobs=53 par=1`, `wall_ms=21,038 ms`），同时 3 GiB 数据挤入页缓存引发内存回收抖动，导致 `FLIP_1` 后卡在苹果 Logo 长达 ~130 秒。
+  - **修复与实机恢复对比**：恢复 `CS_NATIVE4K_UNCACHED = (32 * 1024 * 1024)` 并叠加 `!ui_ready` DDR 带宽保护后：
+    | 指标 | 异常（`256 MiB`） | 修复后（`32 MiB` + DDR 保护） | 变化 |
+    | --- | --- | --- | --- |
+    | `CS4K par` | `1`（退化单核） | **`26`（8 核并行恢复）** | `+25` |
+    | `CS4K wall_ms` | `21,038 ms` | **`11,992 ms`** | **`-9.05 s`** |
+    | `BM SpringBoard` | `65.4s (+26.5s)` | **`57.6s (+18.3s)`** | **`-8.2 s`** |
+    | `BM FLIP_1` | `82.9s (+44.0s)` | **`75.5s (+36.1s)`** | **`-7.9 s`** |
+    | `BM FLIP_4` | `87.5s (+45.6s)` | **`76.6s (+37.3s)`** | **`-8.3 s`** |
+    | `VENUS`（冷启） | 3/3 预分配后正常 | **`st=3 err=0 irq=3 hfi=ok`** | 稳定 3/3 |
+    | `PROF_DDR` | `boost_votes=8 active=0`（开机误降） | **`boost_votes=2 active=0`**（静置后降档） | 正常 |
+    | `BATT` | `100%` | **`99% 4472 mV m_ma=+247 mA`（净充电）** | 正常 |
 - **B 站 HD（`pid=348`，Venus 修复前软解基线）与桌面**：
   - 桌面翻页：`avg=99.6 fps`, `p50=8.33 ms`, `p95=17.15 ms`, `p99=22.14 ms`, `>33.3ms=0`（另一段稳态 `avg=120.6 fps, p50=8.32 ms, >33.3ms=0`）；
   - B 站活跃期：`IMP=108.1 MiB`, `BO=16.8 MiB`, `GPU lvl=6..7 busy=93%..99.9%`, `GPU_REC n=0`, `BO_METH free=520,074 µs (321次, 均值 1.62 ms/次)`, `PROF_WIFI scan_throttled=125 scan_air=1`, `PROF_DDR boost_votes=29->75`, `PROF_UFS async_r=744k async_w=112k pk=31 err=0 sense=0x0`。

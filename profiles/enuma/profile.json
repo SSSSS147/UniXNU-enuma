@@ -2043,7 +2043,7 @@
         {
           "path": "profiles/enuma/ubc-object.py",
           "kind": "source",
-          "sha256": "d5e1cd449631fdc4628629c97aca638f50a5b8607e41752f6bbb766b33a50786"
+          "sha256": "9d78bcd96b87dcedf6f35b16e20f6771a8d011aa9b3f5d50b6caa27d778042a2"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",

@@ -125,7 +125,7 @@ def stage(text):
         "#define CS_NATIVE4K_CHUNK (1024 * 1024)\n"
         "#endif\n"
         "#ifndef CS_NATIVE4K_UNCACHED\n"
-        "#define CS_NATIVE4K_UNCACHED (256 * 1024 * 1024)\n"
+        "#define CS_NATIVE4K_UNCACHED (32 * 1024 * 1024)\n"
         "#endif\n"
         "struct cs_native4k_pass {\n"
         "\tvnode_t                 vp;\n"
@@ -361,13 +361,6 @@ def stage(text):
         text,
         "out:\n\tkfree_data(buffer, CS_NATIVE4K_CHUNK);\n",
         "out:\n\t(void)buffer;\n",
-    )
-    # Raise CS_NATIVE4K_UNCACHED threshold from 32 MiB to 256 MiB so large 3rd-party
-    # Mach-O binaries stay in page cache for dyld instead of double-reading from UFS.
-    text = replace_once(
-        text,
-        "#define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)",
-        "#define CS_NATIVE4K_UNCACHED    (256 * 1024 * 1024)",
     )
     return text
 
