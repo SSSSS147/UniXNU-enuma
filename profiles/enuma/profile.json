@@ -187,7 +187,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "7d3a76051c0e8e4a0672018fb2cf80d326284b0b4959290527ca6e9779218c7b",
+          "sha256": "c1735c7c36260c5345fdd6c1be63d2a47cd446a93022569966f6d1f962d5a792",
           "kind": "patched-source"
         },
         {
@@ -1730,7 +1730,7 @@
         {
           "path": "profiles/enuma/kern-memorystatus-object.py",
           "kind": "source",
-          "sha256": "f3c4226686293a6c69ef7474eec0ca13ce15f31bae5feff74695e58d6a3422d0"
+          "sha256": "0624865c4b4d708b3b916f6b7d1a6458ba794900bd7b2b9a4bc6ddb09f392d64"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",
@@ -2939,7 +2939,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "7d3a76051c0e8e4a0672018fb2cf80d326284b0b4959290527ca6e9779218c7b",
+          "sha256": "c1735c7c36260c5345fdd6c1be63d2a47cd446a93022569966f6d1f962d5a792",
           "kind": "patched-source"
         },
         {
@@ -3318,7 +3318,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "7d3a76051c0e8e4a0672018fb2cf80d326284b0b4959290527ca6e9779218c7b",
+          "sha256": "c1735c7c36260c5345fdd6c1be63d2a47cd446a93022569966f6d1f962d5a792",
           "kind": "patched-source"
         },
         {
@@ -4808,7 +4808,7 @@
         },
         {
           "path": "package/gpu/EnumaGpuPurgeCore.h",
-          "sha256": "e5dcba9b5cd3defb86d9973820ece949ac367ad3622c9e3af9c72896be272971",
+          "sha256": "e0228490907488e6fb207057f6b764e5a0543317b82893bc1ea7adafbbbed011",
           "kind": "source"
         }
       ],
@@ -4926,7 +4926,7 @@
         {
           "path": "package/usb/EnumaAutotestCore.c",
           "kind": "source",
-          "sha256": "c7d36ce6c95059bedd21778261291709665a264340f79a5e517a48a415d26de6"
+          "sha256": "c3b51b8ae6d9284ab37b4819908e52989ebdeac0ab5703043f959151b17616c4"
         },
         {
           "path": "package/usb/EnumaUsbCdc.cpp",

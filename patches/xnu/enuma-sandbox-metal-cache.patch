@@ -1,7 +1,7 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -170,6 +170,94 @@
+@@ -170,6 +170,95 @@
  	});
  }
  
@@ -69,6 +69,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	    strcmp(vn, "NativeAdrenoMetalV2-msl-modules") == 0 ||
 +	    strcmp(vn, "NativeAdrenoMetalV2-msl-cache") == 0 ||
 +	    (vlen >= 9 && strncmp(vn, ".nm_probe", 9) == 0) ||
++	    (vlen > 11 && strncmp(vn, "nmv2-stats-", 11) == 0) ||
 +	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmpso") == 0) ||
 +	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmir3") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".mtlb") == 0) ||

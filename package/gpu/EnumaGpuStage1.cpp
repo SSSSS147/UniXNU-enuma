@@ -73,6 +73,7 @@ extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak
 // under static kernel link (strong board implementations override automatically if present).
 extern "C" volatile uint64_t enuma_gpu_disp_wait_ns = 0ULL;
 extern "C" void enuma_gpu_dcvs_kick(void);
+extern "C" __attribute__((weak)) void enuma_gpu_run_pending_purge(void) {}
 extern "C" __attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}
 extern "C" void sheng_gpu_note_display_wait(void) {
     uint64_t ticks = 0ULL, ns = 0ULL;
@@ -1965,6 +1966,7 @@ void gpu_stage1_thread(void *, wait_result_t) {
                             } else {
                                 IOSleep(sleep_ms);
                             }
+                            enuma_gpu_run_pending_purge();
                             const uint64_t cur_busy = read_busy_xoclk();
                             uint64_t cur_ticks = 0ULL, cur_ns = 0ULL;
                             clock_get_uptime(&cur_ticks);

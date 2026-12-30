@@ -152,6 +152,7 @@ static const char *const k_allowed_prefixes[] = {
     "/private/var/installd",
     "/private/var/tmp",
     "/private/var/mobile/Library/Caches/com.apple.appstored",
+    "/private/var/mobile/Library/Caches/com.nativeadreno.metal",
     "/private/var/mobile/Library/SplashBoard",
     "/private/var/hakios_sapd/nac_signer.conf"
 };

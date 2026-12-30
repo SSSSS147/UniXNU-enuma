@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure C helper for non-blocking Jetsam GPU cache reclaim throttling and stats.
+// Pure C lock-free atomic helper for non-blocking Jetsam GPU cache reclaim throttling and stats.
 #ifndef ENUMA_GPU_PURGE_CORE_H
 #define ENUMA_GPU_PURGE_CORE_H
 
@@ -15,6 +15,8 @@ extern "C" {
 
 struct enuma_gpu_purge_state {
     uint64_t last_run_ns;
+    uint32_t pending;
+    uint32_t _pad;
     uint64_t calls;
     uint64_t reclaimed_objs;
     uint64_t reclaimed_bytes;
@@ -22,35 +24,50 @@ struct enuma_gpu_purge_state {
     uint64_t throttled_skips;
 };
 
-static inline bool enuma_gpu_purge_should_run(struct enuma_gpu_purge_state *st,
-                                              uint64_t now_ns,
-                                              uint64_t min_interval_ns)
+/*
+ * Lock-free request from Jetsam/memorystatus context:
+ * CAS-updates last_run_ns if cooldown has elapsed, sets pending=1 (release),
+ * and returns true so caller wakes the independent non-Jetsam GPU worker.
+ */
+static inline bool enuma_gpu_purge_request(struct enuma_gpu_purge_state *st,
+                                           uint64_t now_ns,
+                                           uint64_t min_interval_ns)
 {
     if (!st) return false;
-    if (st->last_run_ns != 0ULL && now_ns >= st->last_run_ns &&
-        (now_ns - st->last_run_ns) < min_interval_ns) {
-        st->throttled_skips++;
-        return false;
+    const uint64_t next_ts = (now_ns == 0ULL) ? 1ULL : now_ns;
+    uint64_t prev = __atomic_load_n(&st->last_run_ns, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (prev != 0ULL && next_ts >= prev && (next_ts - prev) < min_interval_ns) {
+            __atomic_fetch_add(&st->throttled_skips, 1ULL, __ATOMIC_RELAXED);
+            return false;
+        }
+        if (__atomic_compare_exchange_n(&st->last_run_ns, &prev, next_ts,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&st->pending, 1u, __ATOMIC_RELEASE);
+            return true;
+        }
     }
-    return true;
 }
 
-static inline void enuma_gpu_purge_record(struct enuma_gpu_purge_state *st,
-                                          uint64_t now_ns,
-                                          uint64_t objs,
-                                          uint64_t bytes,
-                                          bool lock_busy)
+static inline bool enuma_gpu_purge_consume_pending(struct enuma_gpu_purge_state *st)
+{
+    if (!st) return false;
+    return __atomic_exchange_n(&st->pending, 0u, __ATOMIC_ACQ_REL) != 0u;
+}
+
+static inline void enuma_gpu_purge_record_work(struct enuma_gpu_purge_state *st,
+                                               uint64_t objs,
+                                               uint64_t bytes,
+                                               bool lock_busy)
 {
     if (!st) return;
     if (lock_busy) {
-        /* Do NOT advance last_run_ns when try_lock failed so next pressure can retry immediately. */
-        st->busy_skips++;
+        __atomic_fetch_add(&st->busy_skips, 1ULL, __ATOMIC_RELAXED);
         return;
     }
-    st->last_run_ns = now_ns;
-    st->calls++;
-    st->reclaimed_objs += objs;
-    st->reclaimed_bytes += bytes;
+    __atomic_fetch_add(&st->calls, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&st->reclaimed_objs, objs, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&st->reclaimed_bytes, bytes, __ATOMIC_RELAXED);
 }
 
 static inline uint32_t enuma_gpu_purge_clamp_batch(uint32_t avail, uint32_t max_batch)

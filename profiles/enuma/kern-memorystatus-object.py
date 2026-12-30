@@ -217,14 +217,11 @@ def stage(text):
         "#if CONFIG_FREEZE\n"
         "\t\tif (consider_frozen_only && !(p->p_memstat_state & P_MEMSTAT_FROZEN)) {\n",
     )
-    # Wave 6 (#69): non-blocking GPU completed-job reclaim before Jetsam kills.
+    # Wave 6.5 (#69): lock-free async GPU reclaim notify only; never skip kill or falsify *memory_reclaimed.
     text = replace_once(
         text,
         "\tkilled = memorystatus_kill_hiwat_proc(errors, &purged, memory_reclaimed);\n",
-        "\tif (enuma_gpu_jetsam_reclaim() > 0 &&\n"
-        "\t    memorystatus_available_pages > memorystatus_available_pages_critical) {\n"
-        "\t\treturn true;\n"
-        "\t}\n"
+        "\t(void)enuma_gpu_jetsam_reclaim();\n"
         "\tkilled = memorystatus_kill_hiwat_proc(errors, &purged, memory_reclaimed);\n",
     )
     return text
