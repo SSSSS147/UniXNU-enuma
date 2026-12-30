@@ -111,7 +111,7 @@ static inline bool enuma_prime_bg_blocked(uint32_t pri,
  * Dual-gate decision for picking idle Prime CPU 7.
  *   panel_dark=true HARD-BLOCKS Prime wakeup to preserve 0 mA deep sleep.
  *   Gate 1 (interactive): touch_boost OR gpu_lease -> pri >= 37 (FG/UI).
- *   Gate 2 (compute):     compute_burst_active     -> pri >= 31 (includes BASEPRI_DEFAULT=31) && pri < 97.
+ *   Gate 2 (compute):     compute_burst_active     -> pri >= 11 (allows UT 11..20 + DEFAULT 31..96; BG <= 10 stays isolated).
  */
 static inline bool enuma_prime_dual_gate_pick(uint32_t pri,
                                               bool panel_dark,
@@ -126,7 +126,7 @@ static inline bool enuma_prime_dual_gate_pick(uint32_t pri,
     if (enuma_prime_bg_blocked(pri, bg_iso_en, burst)) return false;
     if (pri >= ENUMA_SCHED_RT_PRI) return true;
     if ((touch_boost || gpu_lease) && pri >= ENUMA_SCHED_FG_PRI) return true;
-    if (compute_burst && pri >= ENUMA_SCHED_DEFAULT_PRI && pri < ENUMA_SCHED_RT_PRI) return true;
+    if (compute_burst && pri > ENUMA_SCHED_BG_BURST_ISO_PRI && pri < ENUMA_SCHED_RT_PRI) return true;
     return false;
 }
 
@@ -154,8 +154,8 @@ static inline bool enuma_prime_should_upmigrate(uint32_t cur_cpu,
     if (panel_dark || !compute_burst || !prime_idle) return false;
     if (cur_cpu < ENUMA_SCHED_GOLD_FIRST_CPU || cur_cpu > ENUMA_SCHED_GOLD_LAST_CPU) return false;
     if (enuma_prime_bg_blocked(pri, bg_iso_en, true)) return false;
-    /* Keep UI/app/compute threads (31..79); skip kernel housekeeping (80..96) & RT (>=97). */
-    return pri >= ENUMA_SCHED_DEFAULT_PRI && pri < 80u;
+    /* Keep UI/app/compute + burst UT threads (11..79); skip BG (<=10), kernel housekeeping (80..96) & RT (>=97). */
+    return pri > ENUMA_SCHED_BG_BURST_ISO_PRI && pri < 80u;
 }
 
 /* ---------- Work Interval interactive classification & frame tracking ---------- */
@@ -323,6 +323,9 @@ static inline bool enuma_conn_tg_match_name(const char *comm)
         "mDNSResponder",
         "configd",
         "coreaudiod",
+        "logd",
+        "diagnosticd",
+        "symptomsd",
     };
     const size_t n = sizeof(kNames) / sizeof(kNames[0]);
     for (size_t i = 0u; i < n; ++i) {

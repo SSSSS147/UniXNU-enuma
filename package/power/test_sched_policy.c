@@ -17,10 +17,12 @@ static void test_dual_gate_and_panel_dark(void)
     assert(enuma_prime_dual_gate_pick(37u, false, true, false, false, true, true));
     assert(enuma_prime_dual_gate_pick(47u, false, false, true, false, true, true));
 
-    /* Gate 2: compute burst promotes pri 31..96 (includes BASEPRI_DEFAULT=31) */
+    /* Gate 2: compute burst promotes UT 11..20 and pri 31..96; BG <= 10 stays isolated */
     assert(enuma_prime_dual_gate_pick(31u, false, false, false, true, true, true));
     assert(enuma_prime_dual_gate_pick(60u, false, false, false, true, true, true));
-    assert(!enuma_prime_dual_gate_pick(20u, false, false, false, true, true, true));
+    assert(enuma_prime_dual_gate_pick(20u, false, false, false, true, true, true));
+    assert(enuma_prime_dual_gate_pick(11u, false, false, false, true, true, true));
+    assert(!enuma_prime_dual_gate_pick(10u, false, false, false, true, true, true));
 
     /* Panel-dark HARD invariant: blocks all non-RT and even RT wakeups */
     assert(!enuma_prime_dual_gate_pick(47u, true, true, true, true, true, true));
@@ -57,7 +59,9 @@ static void test_bg_iso_and_hint_override(void)
     assert(enuma_prime_should_upmigrate(5u, 79u, false, true, true, true));
     assert(!enuma_prime_should_upmigrate(5u, 80u, false, true, true, true)); /* kernel housekeeping */
     assert(!enuma_prime_should_upmigrate(5u, 97u, false, true, true, true)); /* RT */
-    assert(!enuma_prime_should_upmigrate(5u, 20u, false, true, true, true)); /* BG */
+    assert(enuma_prime_should_upmigrate(5u, 20u, false, true, true, true));  /* burst UT borrowed */
+    assert(enuma_prime_should_upmigrate(5u, 11u, false, true, true, true));  /* burst UT floor */
+    assert(!enuma_prime_should_upmigrate(5u, 10u, false, true, true, true)); /* BG <= 10 stays isolated */
     assert(!enuma_prime_should_upmigrate(3u, 31u, false, true, true, true)); /* E cluster */
     assert(!enuma_prime_should_upmigrate(7u, 50u, false, true, true, true)); /* already Prime */
     assert(!enuma_prime_should_upmigrate(5u, 31u, true, true, true, true));  /* dark */

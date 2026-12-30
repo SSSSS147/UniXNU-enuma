@@ -646,9 +646,10 @@ static void cpufreq_worker(void *, wait_result_t)
 
         uint32_t want0 = 0u, want1 = 0u, want2 = 0u;
         if (!ui_ready && boot_boost) {
-            uint64_t cb_now = 0ULL;
-            clock_get_uptime(&cb_now);
-            __atomic_store_n(&enuma_sched_compute_burst_ns, cb_now + 200000000ULL, __ATOMIC_RELAXED);
+            uint64_t cb_abs = 0ULL, cb_ns = 0ULL;
+            clock_get_uptime(&cb_abs);
+            absolutetime_to_nanoseconds(cb_abs, &cb_ns);
+            __atomic_store_n(&enuma_sched_compute_burst_ns, cb_ns + 200000000ULL, __ATOMIC_RELAXED);
         }
         if (ring_warm) {
             auto cluster_want = [&](const struct epss_domain &dom, uint32_t util_pm, bool do_boost) -> uint32_t {

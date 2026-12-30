@@ -187,7 +187,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "e92ae2d6ae60c02003a067546e25dd4179e65308c2f6b143dbeb2583591359d5",
+          "sha256": "7d3a76051c0e8e4a0672018fb2cf80d326284b0b4959290527ca6e9779218c7b",
           "kind": "patched-source"
         },
         {
@@ -1730,7 +1730,7 @@
         {
           "path": "profiles/enuma/kern-memorystatus-object.py",
           "kind": "source",
-          "sha256": "06e059529773cceeffc8ffe243c18d28cb67b7d7cd90740fa13cd1ffb85456fb"
+          "sha256": "f3c4226686293a6c69ef7474eec0ca13ce15f31bae5feff74695e58d6a3422d0"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",
@@ -2939,7 +2939,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "e92ae2d6ae60c02003a067546e25dd4179e65308c2f6b143dbeb2583591359d5",
+          "sha256": "7d3a76051c0e8e4a0672018fb2cf80d326284b0b4959290527ca6e9779218c7b",
           "kind": "patched-source"
         },
         {
@@ -3318,7 +3318,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "e92ae2d6ae60c02003a067546e25dd4179e65308c2f6b143dbeb2583591359d5",
+          "sha256": "7d3a76051c0e8e4a0672018fb2cf80d326284b0b4959290527ca6e9779218c7b",
           "kind": "patched-source"
         },
         {
@@ -4805,6 +4805,11 @@
         {
           "path": "package/gpu/EnumaA650Zap.h",
           "kind": "source"
+        },
+        {
+          "path": "package/gpu/EnumaGpuPurgeCore.h",
+          "sha256": "e5dcba9b5cd3defb86d9973820ece949ac367ad3622c9e3af9c72896be272971",
+          "kind": "source"
         }
       ],
       "outputs": [
@@ -4896,7 +4901,7 @@
         {
           "path": "package/power/EnumaCpuFreq.cpp",
           "kind": "source",
-          "sha256": "f3ca5f477b58820fb433a75737b46dad7eb2a8ff2376386defdaad8c9d202f80"
+          "sha256": "a24b97a085cd0d7d41bfa0775f3e572a7b3867c0952f314c8597d0137a98c0b4"
         },
         {
           "path": "package/usb/Sm8250Dwc3.h",
@@ -5236,7 +5241,7 @@
         {
           "path": "package/power/EnumaSchedPolicy.h",
           "kind": "source",
-          "sha256": "813ecb4455b1d3bb0217fa6701038bfe79ba50c7eaee8f6f9c754d3992c0ba88"
+          "sha256": "c3c98ba650e9e6afc51f07409a4102a04dda1e0ced4932d1d2313d500dea5349"
         },
         {
           "path": "package/power/EnumaThermal.h",
@@ -5685,7 +5690,7 @@
         {
           "path": "package/power/EnumaSchedPolicy.h",
           "kind": "source",
-          "sha256": "813ecb4455b1d3bb0217fa6701038bfe79ba50c7eaee8f6f9c754d3992c0ba88"
+          "sha256": "c3c98ba650e9e6afc51f07409a4102a04dda1e0ced4932d1d2313d500dea5349"
         },
         {
           "tree": "xnu",

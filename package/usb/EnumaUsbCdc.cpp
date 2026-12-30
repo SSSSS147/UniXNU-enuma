@@ -148,6 +148,7 @@ extern "C" volatile uint32_t enuma_baseband_mhi_diag[8] __attribute__((weak_impo
 extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_baseband_get_data_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_baseband_get_snap_lines(char *out, size_t cap) __attribute__((weak_import));
+extern "C" void enuma_gpu_get_purge_stats(uint64_t out[5]) __attribute__((weak_import));
 extern "C" int enuma_baseband_set_online(void) __attribute__((weak_import));
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
@@ -3487,6 +3488,18 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                      native_adreno_recovery_fault[0], native_adreno_recovery_fault[1],
                      native_adreno_recovery_fault[2], native_adreno_recovery_fault[3],
                      native_adreno_recovery_fault[4]);
+            tx_enqueue_str(c, line);
+        }
+        if (&enuma_gpu_get_purge_stats) {
+            uint64_t ps[5] = {};
+            enuma_gpu_get_purge_stats(ps);
+            snprintf(line, sizeof(line),
+                     "GPU_PURGE calls=%llu objs=%llu kb=%llu busy=%llu thr=%llu\r\n",
+                     static_cast<unsigned long long>(ps[0]),
+                     static_cast<unsigned long long>(ps[1]),
+                     static_cast<unsigned long long>(ps[2] >> 10),
+                     static_cast<unsigned long long>(ps[3]),
+                     static_cast<unsigned long long>(ps[4]));
             tx_enqueue_str(c, line);
         }
         if (&native_adreno_pool_state && &native_adreno_pool_views && &native_adreno_pool_fallbacks) {

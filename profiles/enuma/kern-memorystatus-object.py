@@ -34,6 +34,7 @@ def stage(text):
     text = replace_once(
         text,
         "__private_extern__ void\nmemorystatus_init(void)\n{\n",
+        "__attribute__((weak)) uint64_t enuma_gpu_jetsam_reclaim(void) { return 0; }\n\n"
         "/*\n"
         " * Ported from pubglite55/UniXNU-nuwa (nuwa-jetsam-min-memlimit.patch, 2b6a816):\n"
         " * floor positive per-process memlimits to avoid iconservicesagent/daemon\n"
@@ -215,6 +216,16 @@ def stage(text):
         "\t\t}\n\n"
         "#if CONFIG_FREEZE\n"
         "\t\tif (consider_frozen_only && !(p->p_memstat_state & P_MEMSTAT_FROZEN)) {\n",
+    )
+    # Wave 6 (#69): non-blocking GPU completed-job reclaim before Jetsam kills.
+    text = replace_once(
+        text,
+        "\tkilled = memorystatus_kill_hiwat_proc(errors, &purged, memory_reclaimed);\n",
+        "\tif (enuma_gpu_jetsam_reclaim() > 0 &&\n"
+        "\t    memorystatus_available_pages > memorystatus_available_pages_critical) {\n"
+        "\t\treturn true;\n"
+        "\t}\n"
+        "\tkilled = memorystatus_kill_hiwat_proc(errors, &purged, memory_reclaimed);\n",
     )
     return text
 

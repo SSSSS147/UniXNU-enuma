@@ -46,6 +46,7 @@ run_test test_cs4k_cache package/compat/test_cs4k_cache.c -Ipackage/compat
 run_test test_fairplay_aes package/fairplay/test_fairplay_aes.c -Ipackage/fairplay
 run_test test_a650_hw_init package/gpu/test_a650_hw_init.c package/gpu/EnumaA650HwInit.c -Ipackage/gpu
 run_test test_a650_zap package/gpu/test_a650_zap.c package/gpu/EnumaA650Zap.c -Ipackage/gpu
+run_test test_gpu_purge package/gpu/test_gpu_purge.c -Ipackage/gpu
 run_test test_fastchg package/power/test_fastchg.c package/power/Bq25970Pump.c package/power/Pm8150bPdPhy.c -Ipackage/power
 run_test test_geni_i2c package/power/test_geni_i2c.c package/power/EnumaGeniI2c.c -Ipackage/power
 run_test test_passcode_aks package/keystore/test_passcode_aks.c package/keystore/EnumaPasscodeCore.c -Ipackage/keystore

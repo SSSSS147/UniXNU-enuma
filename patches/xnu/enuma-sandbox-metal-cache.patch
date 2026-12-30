@@ -1,7 +1,7 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -170,6 +170,90 @@
+@@ -170,6 +170,94 @@
  	});
  }
  
@@ -56,8 +56,11 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	size_t vlen = strlen(vn);
 +	bool parent_is_msl_modules = (vp->v_parent != NULL && vp->v_parent->v_name != NULL &&
 +	    strcmp(vp->v_parent->v_name, "NativeAdrenoMetalV2-msl-modules") == 0);
++	bool parent_is_msl_cache = (vp->v_parent != NULL && vp->v_parent->v_name != NULL &&
++	    strcmp(vp->v_parent->v_name, "NativeAdrenoMetalV2-msl-cache") == 0);
 +	bool maybe_cache = (enuma_is_hex2(vn, vlen) ||
 +	    parent_is_msl_modules ||
++	    parent_is_msl_cache ||
 +	    enuma_is_clang_pcm_name(vn, vlen) ||
 +	    strcmp(vn, "com.nativeadreno.metal") == 0 ||
 +	    strcmp(vn, "pso-v2") == 0 || strcmp(vn, "pso-v1") == 0 ||
@@ -68,6 +71,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	    (vlen >= 9 && strncmp(vn, ".nm_probe", 9) == 0) ||
 +	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmpso") == 0) ||
 +	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmir3") == 0) ||
++	    (vlen > 5 && strcmp(vn + vlen - 5, ".mtlb") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".cs4k") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".data") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".lock") == 0) ||
