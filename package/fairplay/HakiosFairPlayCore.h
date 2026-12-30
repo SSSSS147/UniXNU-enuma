@@ -660,12 +660,27 @@ hakios_fp_aes128_ecb_encrypt(const uint8_t key[HAKIOS_FP_KEY_BYTES],
  * Supports both in-place (in == out) and disjoint (in != out) buffers safely.
  * If iv == NULL, an all-zero 16-byte IV is used.
  */
+typedef void (*hakios_fp_aes128_cbc_hw_fn)(
+    const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
+    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len);
+
+#if defined(__GNUC__) || defined(__clang__)
+static hakios_fp_aes128_cbc_hw_fn g_hakios_fp_aes_hw_fn __attribute__((unused)) = NULL;
+#else
+static hakios_fp_aes128_cbc_hw_fn g_hakios_fp_aes_hw_fn = NULL;
+#endif
+
 static inline int32_t
 hakios_fp_aes128_cbc_decrypt_rk(const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
     const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len)
 {
 	if (rk == NULL || in == NULL || out == NULL || len == 0u || (len & 15u) != 0u) {
 		return HAKIOS_FP_ERR_INVAL;
+	}
+	hakios_fp_aes128_cbc_hw_fn hw_fn = g_hakios_fp_aes_hw_fn;
+	if (hw_fn != NULL) {
+		hw_fn(rk, iv, in, out, len);
+		return HAKIOS_FP_OK;
 	}
 	uint8_t chain[16];
 	uint8_t next_chain[16];

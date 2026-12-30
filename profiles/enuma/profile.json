@@ -187,7 +187,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "3118f0b86f412eb0573f9e82f1029ff8a8f70f8538362844e0aa62e7ef54d26f",
+          "sha256": "a211b1880f48427a7a317d1a1b5e4322e924e28ad510f6c8acc85ed58f58f915",
           "kind": "patched-source"
         },
         {
@@ -634,7 +634,7 @@
         },
         {
           "path": "profiles/enuma/keystore.py",
-          "sha256": "bdaf95bd11893d1b26e32d5d467cf1a7cbfed66bc37bbdc31aed8487d595325c",
+          "sha256": "b71a1a2316c2a39b199c87e7c1e2a9bb4179073abae7e3511db401c6edb214c8",
           "kind": "source"
         },
         {
@@ -697,12 +697,17 @@
         },
         {
           "path": "package/fairplay/hakios_fairplay.c",
-          "sha256": "67435038bf6facd64234cbd520d1811060a1dd1a825528b67f3a68a449c8209d",
+          "sha256": "240f6b87fefd9c1c60b88f39040ab65eee4bbeb5a0e698a043bb20ffe88b739c",
           "kind": "source"
         },
         {
           "path": "package/fairplay/HakiosFairPlayCore.h",
-          "sha256": "12fe28c62d17021300b52d1513e10a98b99888c65539be01e37f5ea49ddf601b",
+          "sha256": "bfead65c6badf64477199f98c604cff161c0bfe0a51abd0f04044367447415d8",
+          "kind": "source"
+        },
+        {
+          "path": "package/fairplay/HakiosAesArm64.S",
+          "sha256": "bac141349c81c2abd49875ba0c56535fb121ca4e8e0e27251d5416116f298220",
           "kind": "source"
         },
         {
@@ -2934,7 +2939,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "3118f0b86f412eb0573f9e82f1029ff8a8f70f8538362844e0aa62e7ef54d26f",
+          "sha256": "a211b1880f48427a7a317d1a1b5e4322e924e28ad510f6c8acc85ed58f58f915",
           "kind": "patched-source"
         },
         {
@@ -3313,7 +3318,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "3118f0b86f412eb0573f9e82f1029ff8a8f70f8538362844e0aa62e7ef54d26f",
+          "sha256": "a211b1880f48427a7a317d1a1b5e4322e924e28ad510f6c8acc85ed58f58f915",
           "kind": "patched-source"
         },
         {
@@ -4891,7 +4896,7 @@
         {
           "path": "package/power/EnumaCpuFreq.cpp",
           "kind": "source",
-          "sha256": "846e1472be8ffa77dc94a7f88f9c5a32f929f9ab73860789cd0882e74e804f83"
+          "sha256": "d7394bb3e166e317bb67b9367a6231c63b71b603c6003ee1ee8afced5fb3fa8e"
         },
         {
           "path": "package/usb/Sm8250Dwc3.h",

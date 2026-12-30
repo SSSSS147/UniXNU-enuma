@@ -32,6 +32,8 @@ extern "C" volatile uint32_t enuma_wi_overruns = 0u;
 extern "C" void enuma_cpufreq_kick(void);
 extern "C" void enuma_gpu_dcvs_kick(void) __attribute__((weak_import));
 extern "C" int enuma_ddr_bw_set_level(uint32_t high) __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_dec_pages __attribute__((weak_import));
+extern "C" volatile uint64_t cs_native4k_bytes __attribute__((weak_import));
 
 static struct enuma_wi_frame_tracker g_enuma_wi_tracker = {};
 static volatile uint32_t g_ui_quantum_expiries = 0u;
@@ -405,6 +407,7 @@ static void cpufreq_worker(void *, wait_result_t)
     // Optional screen-off / backlight & Venus active playback awareness.
     uint32_t prev_venus_etb = 0u, prev_venus_ftb = 0u;
     uint64_t venus_active_until_ns = 0ULL;
+    uint64_t prev_fp_dec = 0ULL, prev_cs4k_bytes = 0ULL;
     // 8-sample (~64ms) + 2-sample (~16ms) per-CPU busy/idle ring for fast per-cluster ramp-up (WALT-lite).
     static constexpr uint32_t kCpuRingLen = 8u;
     static constexpr uint32_t kCpuFastWin = 2u;
@@ -483,9 +486,18 @@ static void cpufreq_worker(void *, wait_result_t)
         const uint64_t cur_ufs_reads = cur_data_reads + (uint64_t)cur_async_reads;
         const uint64_t ufs_read_delta = cur_ufs_reads - prev_ufs_reads;
         prev_ufs_reads = cur_ufs_reads;
+        const uint64_t cur_fp_dec = (&enuma_fp_dec_pages)
+            ? __atomic_load_n(&enuma_fp_dec_pages, __ATOMIC_RELAXED) : 0ULL;
+        const uint64_t fp_dec_delta = cur_fp_dec - prev_fp_dec;
+        prev_fp_dec = cur_fp_dec;
+        const uint64_t cur_cs4k_bytes = (&cs_native4k_bytes)
+            ? __atomic_load_n(&cs_native4k_bytes, __ATOMIC_RELAXED) : 0ULL;
+        const uint64_t cs4k_delta = cur_cs4k_bytes - prev_cs4k_bytes;
+        prev_cs4k_bytes = cur_cs4k_bytes;
         const bool recent_touch_3s = (last_touch_ns != 0ULL) &&
                                      (now_ns <= last_touch_ns || (now_ns - last_touch_ns) <= 3000ULL * 1000000ULL);
-        if (thermal_boost_ok && ui_ready && recent_touch_3s && ufs_read_delta >= 4ULL) {
+        const bool heavy_cold_load = (fp_dec_delta >= 8ULL) || (cs4k_delta >= 262144ULL);
+        if (thermal_boost_ok && ui_ready && ((recent_touch_3s && ufs_read_delta >= 4ULL) || heavy_cold_load)) {
             launch_boost_until_ns = now_ns + 1500ULL * 1000000ULL;
         }
         const bool launch_boost = thermal_boost_ok && ui_ready && (now_ns < launch_boost_until_ns);

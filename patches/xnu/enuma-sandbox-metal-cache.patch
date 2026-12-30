@@ -1,7 +1,7 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -170,6 +170,53 @@
+@@ -170,6 +170,71 @@
  	});
  }
  
@@ -11,6 +11,21 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +{
 +	return strncmp(path, prefix, plen) == 0 &&
 +	    (path[plen] == '\0' || path[plen] == '/');
++}
++
++static bool
++enuma_is_hex2(const char *s, size_t len)
++{
++	if (len != 2u) {
++		return false;
++	}
++	for (size_t i = 0u; i < 2u; ++i) {
++		char c = s[i];
++		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
++			return false;
++		}
++	}
++	return true;
 +}
 +
 +/*
@@ -27,10 +42,13 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	}
 +	const char *vn = vp->v_name;
 +	size_t vlen = strlen(vn);
-+	bool maybe_cache = (strcmp(vn, "com.nativeadreno.metal") == 0 ||
++	bool maybe_cache = (enuma_is_hex2(vn, vlen) ||
++	    strcmp(vn, "com.nativeadreno.metal") == 0 ||
 +	    strcmp(vn, "pso-v2") == 0 || strcmp(vn, "pso-v1") == 0 ||
 +	    strcmp(vn, "air-v3") == 0 || strcmp(vn, "nircache") == 0 ||
 +	    strcmp(vn, "cs4k") == 0 || strcmp(vn, "fp-cache") == 0 ||
++	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmpso") == 0) ||
++	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmir3") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".cs4k") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".data") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".lock") == 0) ||
@@ -42,7 +60,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	if (!maybe_cache) {
 +		return false;
 +	}
-+	char path[160];
++	char path[256];
 +	int pathlen = (int)sizeof(path);
 +	if (vn_getpath(vp, path, &pathlen) != 0) {
 +		return false;

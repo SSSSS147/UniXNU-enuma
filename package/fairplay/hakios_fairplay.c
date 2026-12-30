@@ -556,6 +556,50 @@ hakios_fairplay_init(void)
 		return;
 	}
 
+#if defined(__aarch64__) || defined(__arm64__)
+	{
+		extern void hakios_fp_aes128_cbc_decrypt_hw(
+		    const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
+		    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len);
+		uint32_t hwaes_arg = 1u;
+		(void)PE_parse_boot_argn("enuma-fp-hwaes", &hwaes_arg, sizeof(hwaes_arg));
+		if (hwaes_arg != 0u) {
+			static const uint8_t k_key[16] = {
+				0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+				0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+			};
+			static const uint8_t k_iv[16] = {
+				0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+				0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+			};
+			uint8_t rk[HAKIOS_FP_AES128_RK_BYTES];
+			uint8_t ct[64];
+			uint8_t sw_out[64];
+			uint8_t hw_out[64];
+			for (unsigned i = 0u; i < sizeof(ct); ++i) {
+				ct[i] = (uint8_t)(i * 19u + 7u);
+			}
+			hakios_fp_aes128_expand_key(k_key, rk);
+			g_hakios_fp_aes_hw_fn = NULL;
+			(void)hakios_fp_aes128_cbc_decrypt_rk(rk, k_iv, ct, sw_out, sizeof(ct));
+			hakios_fp_aes128_cbc_decrypt_hw(rk, k_iv, ct, hw_out, sizeof(ct));
+			if (memcmp(sw_out, hw_out, sizeof(ct)) == 0) {
+				memcpy(hw_out, ct, sizeof(ct));
+				hakios_fp_aes128_cbc_decrypt_hw(rk, k_iv, hw_out, hw_out, sizeof(hw_out));
+			}
+			if (memcmp(sw_out, hw_out, sizeof(ct)) == 0) {
+				g_hakios_fp_aes_hw_fn = hakios_fp_aes128_cbc_decrypt_hw;
+				printf("hakios-fp: hw-aes=1 (self-test PASS)\n");
+			} else {
+				printf("hakios-fp: hw-aes=0 (self-test MISMATCH, fallback SW)\n");
+			}
+			hakios_fp_secure_zero(rk, sizeof(rk));
+		} else {
+			printf("hakios-fp: hw-aes=0 (disabled via boot-arg)\n");
+		}
+	}
+#endif
+
 	HakiosFpMemOps mem_ops = {
 		.alloc_fn = hakios_fp_kalloc_cb,
 		.free_fn = hakios_fp_kfree_cb,

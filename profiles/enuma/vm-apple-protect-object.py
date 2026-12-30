@@ -53,6 +53,23 @@ def stage(text, diag_level=1):
         "\t}\n"
         "\treturn (uint32_t)val;\n"
         "}\n"
+        "static uint32_t\n"
+        "enuma_ap_prefill_bytes(void)\n"
+        "{\n"
+        "\tstatic int cached = -1;\n"
+        "\tint val = __atomic_load_n(&cached, __ATOMIC_RELAXED);\n"
+        "\tif (__improbable(val < 0)) {\n"
+        "\t\tuint32_t arg = 32768u;\n"
+        "\t\t(void)PE_parse_boot_argn(\"enuma-ap-prefill\", &arg, sizeof(arg));\n"
+        "\t\tif (arg > 65536u) {\n"
+        "\t\t\targ = 65536u;\n"
+        "\t\t}\n"
+        "\t\targ &= ~(uint32_t)(PAGE_SIZE - 1u);\n"
+        "\t\tval = (int)arg;\n"
+        "\t\t__atomic_store_n(&cached, val, __ATOMIC_RELAXED);\n"
+        "\t}\n"
+        "\treturn (uint32_t)val;\n"
+        "}\n"
         "static uint64_t enuma_ap_req_no = 0ULL;\n"
         "static uint64_t enuma_ap_setup_no = 0ULL;\n")
     text = replace_once(
@@ -82,6 +99,35 @@ def stage(text, diag_level=1):
         "\t\t\t}\n"
         "\t\t}\n"
         "\t}\n")
+    text = replace_once(
+        text,
+        "\tupl_size = length;\n"
+        "\tupl_flags =\n",
+        "\tupl_size = length;\n"
+        "\t{\n"
+        "\t\tconst uint32_t pf_bytes = enuma_ap_prefill_bytes();\n"
+        "\t\tif (pf_bytes > upl_size && offset >= pager->crypto_start && offset < pager->crypto_end) {\n"
+        "\t\t\tconst vm_object_offset_t remain = pager->crypto_end - offset;\n"
+        "\t\t\tconst vm_object_size_t want = (remain < (vm_object_offset_t)pf_bytes) ? remain : (vm_object_offset_t)pf_bytes;\n"
+        "\t\t\tconst upl_size_t aligned_want = (upl_size_t)(want & ~(vm_object_size_t)(PAGE_SIZE - 1u));\n"
+        "\t\t\tif (aligned_want > upl_size) {\n"
+        "\t\t\t\tupl_size = aligned_want;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tupl_flags =\n")
+    text = replace_once(
+        text,
+        "\tupl_pl = UPL_GET_INTERNAL_PAGE_LIST(upl);\n"
+        "\tpl_count = length / PAGE_SIZE;\n"
+        "\tfor (cur_offset = 0;\n"
+        "\t    retval == KERN_SUCCESS && cur_offset < length;\n"
+        "\t    cur_offset += PAGE_SIZE) {\n",
+        "\tupl_pl = UPL_GET_INTERNAL_PAGE_LIST(upl);\n"
+        "\tpl_count = upl->u_size / PAGE_SIZE;\n"
+        "\tfor (cur_offset = 0;\n"
+        "\t    retval == KERN_SUCCESS && cur_offset < upl->u_size;\n"
+        "\t    cur_offset += PAGE_SIZE) {\n")
     text = replace_once(
         text,
         "\t\tkr = vm_fault_page(src_top_object,\n"

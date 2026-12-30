@@ -63,6 +63,17 @@ def build(headers, output):
                                output / "hakios_fairplay.o")
     argv.extend(("-I", str(FAIRPLAY), "-I", str(PACKAGE / "compat")))
     core.run(argv, cwd=cwd, env=env)
+    hwaes_src = FAIRPLAY / "HakiosAesArm64.S"
+    hwaes_obj = output / "HakiosAesArm64.o"
+    hwaes_argv = [
+        "/opt/unixnu-linux/CommandLineTools/usr/bin/clang",
+        "-target", "arm64-apple-ios17.0",
+        "-x", "assembler-with-cpp",
+        "-march=armv8.2-a+crypto",
+        "-c", str(hwaes_src),
+        "-o", str(hwaes_obj),
+    ]
+    core.run(hwaes_argv, cwd=cwd, env=env)
     pkb_src = PACKAGE / "keystore/EnumaPasscodeCore.c"
     pkb_obj = output / "EnumaPasscodeCore.o"
     pkb_cwd, pkb_argv = kdebug.command(output / "ramblock-work/headers", pkb_src, pkb_obj)
@@ -80,7 +91,7 @@ def build(headers, output):
     helper["export_initializer"](late)
     core.run([core.AR, "rcsD", output / "libAppleKeyStoreState.a",
               late, output / "EnumaKeyStoreProbe.o", output / "hakios_fairplay.o",
-              output / "EnumaPasscodeCore.o"], env=env)
+              hwaes_obj, output / "EnumaPasscodeCore.o"], env=env)
 
 
 def main():
