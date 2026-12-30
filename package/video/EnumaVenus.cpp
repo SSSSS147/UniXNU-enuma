@@ -1906,24 +1906,50 @@ extern "C" void enuma_venus_dcache_sync(const void *va, uint32_t len)
     venus_dcache_clean_inv(va, static_cast<size_t>(len));
 }
 
+extern "C" {
+volatile uint64_t enuma_venus_civac_calls = 0ULL;
+volatile uint64_t enuma_venus_civac_bytes = 0ULL;
+volatile uint64_t enuma_venus_civac_us = 0ULL;
+}
+
+static bool enuma_venus_fullsync_enabled(void)
+{
+    static int cached = -1;
+    int st = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (st < 0) {
+        uint32_t val = 0u;
+        (void)PE_parse_boot_argn("enuma-venus-fullsync", &val, sizeof(val));
+        st = (val != 0u) ? 1 : 0;
+        __atomic_store_n(&cached, st, __ATOMIC_RELAXED);
+    }
+    return st != 0;
+}
+
 /* Broadcast Inner-Shareable dc civac by VA across every physical segment of an
  * IOMemoryDescriptor, bypassing XNU's dcache_incoherent_io_flush64() which on
  * SM8250 (FEAT_CCIDX=1 without arm64-ccidx-cache-info) degrades to single-core
  * Set-0 DC CISW. Matches NativeAdrenoMaintainPhysicalPages() pattern. */
-extern "C" void enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, uint64_t len)
+extern "C" int enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, uint64_t len)
 {
     IOMemoryDescriptor *desc = reinterpret_cast<IOMemoryDescriptor *>(iomem_desc);
-    if (!desc || len == 0u) return;
+    if (!desc || len == 0u) return 0;
     const uint64_t desc_len = static_cast<uint64_t>(desc->getLength());
-    if (offset >= desc_len) return;
+    if (offset >= desc_len) return -22;
     if (len > desc_len - offset) len = desc_len - offset;
+    uint64_t t0 = 0ULL, t1 = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &t0);
     uint64_t cur = offset;
     uint64_t end = offset + len;
+    uint64_t synced = 0ULL;
+    int rc = 0;
     while (cur < end) {
         IOByteCount seg_len = 0u;
         addr64_t pa = desc->getPhysicalSegment(static_cast<IOByteCount>(cur),
                                                &seg_len, kIOMemoryMapperNone);
-        if (pa == 0u || seg_len == 0u) break;
+        if (pa == 0u || seg_len == 0u) {
+            rc = -14; /* EFAULT: invalid physical segment */
+            break;
+        }
         uint64_t chunk = static_cast<uint64_t>(seg_len);
         if (chunk > end - cur) chunk = end - cur;
         if (pa >= 0x80000000ULL) {
@@ -1934,10 +1960,34 @@ extern "C" void enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, 
             for (uintptr_t p = start; p < vend; p += 64u) {
                 __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
             }
+            synced += chunk;
         }
         cur += chunk;
     }
     __asm__ volatile("dsb sy" : : : "memory");
+    absolutetime_to_nanoseconds(mach_absolute_time(), &t1);
+    __atomic_add_fetch(&enuma_venus_civac_calls, 1ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&enuma_venus_civac_bytes, synced, __ATOMIC_RELAXED);
+    if (t1 > t0) {
+        __atomic_add_fetch(&enuma_venus_civac_us, (t1 - t0) / 1000ULL, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+extern "C" int enuma_venus_dcache_inv_probe_desc(void *iomem_desc, uint64_t y_bytes, uint64_t total_bytes)
+{
+    if (enuma_venus_fullsync_enabled()) {
+        return enuma_venus_dcache_sync_desc(iomem_desc, 0u, total_bytes);
+    }
+    IOMemoryDescriptor *desc = reinterpret_cast<IOMemoryDescriptor *>(iomem_desc);
+    if (!desc || total_bytes == 0u) return -22;
+    if (y_bytes < 128u || total_bytes < y_bytes + 64u) {
+        return enuma_venus_dcache_sync_desc(iomem_desc, 0u, total_bytes < 192u ? total_bytes : 192u);
+    }
+    int rc = enuma_venus_dcache_sync_desc(iomem_desc, 0u, 64u);
+    if (rc == 0) rc = enuma_venus_dcache_sync_desc(iomem_desc, y_bytes / 2u, 64u);
+    if (rc == 0) rc = enuma_venus_dcache_sync_desc(iomem_desc, y_bytes, 64u);
+    return rc;
 }
 
 static bool venus_desc_read_sample(IOMemoryDescriptor *desc, uint64_t offset, uint8_t *out, uint32_t len)

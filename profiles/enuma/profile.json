@@ -187,12 +187,12 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "a493a2ad72b9e70b664e0c27c7df020f296687b8bd5b002029a2ed81270384c0",
+          "sha256": "10325aa4fe7454563d24beaab65cfe26cc2c63c3100ae8c3df951abeb39a5286",
           "kind": "patched-source"
         },
         {
           "path": "patches/xnu/series",
-          "sha256": "4e9a4123a7aff20cd4e6c17ba737d7c3e244d3f19cc2be7753f24eadc5e2563c",
+          "sha256": "cf54e806a3abb6537b5cf366695746c51fd11052a8d9a5e17bfd8255f4f8176f",
           "kind": "source"
         },
         {
@@ -2043,7 +2043,7 @@
         {
           "path": "profiles/enuma/ubc-object.py",
           "kind": "source",
-          "sha256": "690e8b1a244d133ce873184d21f8407f69d1b5e43c44b5ab315b7b05f8077391"
+          "sha256": "d5e1cd449631fdc4628629c97aca638f50a5b8607e41752f6bbb766b33a50786"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",
@@ -2090,6 +2090,10 @@
           "path": "package/compat/EnumaWeChatTramp4k.h",
           "kind": "source",
           "sha256": "fb1a54ce42273a6331b1df604739c809653ebbdb52d7fc9419643a29cf9b9b4b"
+        },
+        {
+          "path": "package/compat/EnumaCs4kCache.h",
+          "kind": "source"
         }
       ],
       "outputs": [
@@ -2928,12 +2932,12 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "a493a2ad72b9e70b664e0c27c7df020f296687b8bd5b002029a2ed81270384c0",
+          "sha256": "10325aa4fe7454563d24beaab65cfe26cc2c63c3100ae8c3df951abeb39a5286",
           "kind": "patched-source"
         },
         {
           "path": "patches/xnu/series",
-          "sha256": "4e9a4123a7aff20cd4e6c17ba737d7c3e244d3f19cc2be7753f24eadc5e2563c",
+          "sha256": "cf54e806a3abb6537b5cf366695746c51fd11052a8d9a5e17bfd8255f4f8176f",
           "kind": "source"
         },
         {
@@ -3307,12 +3311,12 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "a493a2ad72b9e70b664e0c27c7df020f296687b8bd5b002029a2ed81270384c0",
+          "sha256": "10325aa4fe7454563d24beaab65cfe26cc2c63c3100ae8c3df951abeb39a5286",
           "kind": "patched-source"
         },
         {
           "path": "patches/xnu/series",
-          "sha256": "4e9a4123a7aff20cd4e6c17ba737d7c3e244d3f19cc2be7753f24eadc5e2563c",
+          "sha256": "cf54e806a3abb6537b5cf366695746c51fd11052a8d9a5e17bfd8255f4f8176f",
           "kind": "source"
         },
         {
@@ -4540,7 +4544,9 @@
         "--xnu",
         "{node:xnu-objects}",
         "--output",
-        "{out}/result"
+        "{out}/result",
+        "--diag-level",
+        "0"
       ],
       "inputs": [
         {
@@ -4883,7 +4889,7 @@
         {
           "path": "package/power/EnumaCpuFreq.cpp",
           "kind": "source",
-          "sha256": "3e555a12d3d1025ba65bcc141e8d2c0d5b12f25141767a81415c93aaaa2bfaf3"
+          "sha256": "67aad0ac6cf8cd70f4c51abc3de56dd83e17c85969c58bc0f6f58f14f0eeefd3"
         },
         {
           "path": "package/usb/Sm8250Dwc3.h",
@@ -5223,7 +5229,7 @@
         {
           "path": "package/power/EnumaSchedPolicy.h",
           "kind": "source",
-          "sha256": "4e13ef04946c99fd518d00fd6387025a4e0afa9064fe7f9fcb1a5500983038ae"
+          "sha256": "b5e5695d0d267c3f020f0e1e6c8bc6c0a6bf59f1c87b5a9cfa6638f93acade85"
         },
         {
           "path": "package/power/EnumaThermal.h",
@@ -5672,7 +5678,7 @@
         {
           "path": "package/power/EnumaSchedPolicy.h",
           "kind": "source",
-          "sha256": "4e13ef04946c99fd518d00fd6387025a4e0afa9064fe7f9fcb1a5500983038ae"
+          "sha256": "b5e5695d0d267c3f020f0e1e6c8bc6c0a6bf59f1c87b5a9cfa6638f93acade85"
         },
         {
           "tree": "xnu",
@@ -5828,7 +5834,7 @@
         {
           "path": "configs/enuma_ufs_boot.toml",
           "kind": "source",
-          "sha256": "6e94e767b50f8360540e7e658e7811bb6e0ea2630323599dfcdc4883479a9c4d"
+          "sha256": "873ee24f0a50ad8e84bbfbb10dca15de6652467bf01be8baf3121a80202c8bc5"
         },
         {
           "path": "configs/enuma_ufs_boot_defconfig",
@@ -5949,7 +5955,7 @@
         {
           "path": "configs/enuma_ufs_boot.toml",
           "kind": "source",
-          "sha256": "6e94e767b50f8360540e7e658e7811bb6e0ea2630323599dfcdc4883479a9c4d"
+          "sha256": "873ee24f0a50ad8e84bbfbb10dca15de6652467bf01be8baf3121a80202c8bc5"
         },
         {
           "path": "configs/enuma_ufs_boot_defconfig",

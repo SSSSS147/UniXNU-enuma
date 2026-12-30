@@ -331,6 +331,31 @@ static inline bool enuma_conn_tg_match_name(const char *comm)
     return false;
 }
 
+#define ENUMA_DDR_BURST_HOLD_NS       960000000ULL /* 960 ms LPDDR5/LLCC burst hold */
+
+static inline bool enuma_ddr_bw_should_boost(bool panel_dark,
+                                             bool bright_idle_drop,
+                                             bool burst_event,
+                                             uint64_t now_ns,
+                                             uint64_t *hold_until_ns)
+{
+    if (panel_dark) {
+        if (hold_until_ns) *hold_until_ns = 0ULL;
+        return false;
+    }
+    if (burst_event) {
+        const uint64_t until = (UINT64_MAX - now_ns < ENUMA_DDR_BURST_HOLD_NS)
+            ? UINT64_MAX : (now_ns + ENUMA_DDR_BURST_HOLD_NS);
+        if (hold_until_ns) *hold_until_ns = until;
+        return true;
+    }
+    if (bright_idle_drop) {
+        if (hold_until_ns) *hold_until_ns = 0ULL;
+        return false;
+    }
+    return hold_until_ns && (*hold_until_ns != 0ULL) && (now_ns < *hold_until_ns);
+}
+
 #ifdef __cplusplus
 }
 #endif

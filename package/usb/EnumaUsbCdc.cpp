@@ -68,6 +68,18 @@ extern "C" uint64_t cs_native4k_wall_ticks __attribute__((weak_import));
 extern "C" uint64_t cs_native4k_bytes __attribute__((weak_import));
 extern "C" unsigned long cs_native4k_ready_blobs __attribute__((weak_import));
 extern "C" unsigned long cs_native4k_parallel_blobs __attribute__((weak_import));
+extern "C" unsigned long cs_native4k_cache_hits __attribute__((weak_import));
+extern "C" unsigned long cs_native4k_cache_misses __attribute__((weak_import));
+extern "C" unsigned long cs_native4k_cache_writes __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_venus_civac_calls __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_venus_civac_bytes __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_venus_civac_us __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_wifi_scan_throttled __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_wifi_scan_air __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_wifi_rx_frames __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_wifi_tx_frames __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_ddr_boost_votes __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_ddr_boost_active __attribute__((weak_import));
 extern "C" uint64_t native_ufs_read_ticks __attribute__((weak_import));
 extern "C" uint64_t native_ufs_verify_ticks __attribute__((weak_import));
 extern "C" uint64_t native_ufs_verified_blocks __attribute__((weak_import));
@@ -3935,6 +3947,40 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
             tx_enqueue_str(c, line);
         }
         tx_enqueue_str(c, "=== END BT ===\r\n");
+    } else if (strcmp(cmd, "prof") == 0) {
+        char pline[256];
+        snprintf(pline, sizeof(pline),
+                 "PROF_VENUS civac_calls=%llu civac_bytes=%llu civac_us=%llu vt_copies=%u\r\n",
+                 static_cast<unsigned long long>((&enuma_venus_civac_calls != nullptr) ? __atomic_load_n(&enuma_venus_civac_calls, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_venus_civac_bytes != nullptr) ? __atomic_load_n(&enuma_venus_civac_bytes, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_venus_civac_us != nullptr) ? __atomic_load_n(&enuma_venus_civac_us, __ATOMIC_RELAXED) : 0ULL),
+                 (&vt_host_copies != nullptr) ? __atomic_load_n(&vt_host_copies, __ATOMIC_RELAXED) : 0u);
+        tx_enqueue_str(c, pline);
+        snprintf(pline, sizeof(pline),
+                 "PROF_CS4K bytes=%llu read_ticks=%llu hash_ticks=%llu cache_hits=%lu cache_misses=%lu cache_writes=%lu\r\n",
+                 static_cast<unsigned long long>((&cs_native4k_bytes != nullptr) ? cs_native4k_bytes : 0ULL),
+                 static_cast<unsigned long long>((&cs_native4k_read_ticks != nullptr) ? cs_native4k_read_ticks : 0ULL),
+                 static_cast<unsigned long long>((&cs_native4k_hash_ticks != nullptr) ? cs_native4k_hash_ticks : 0ULL),
+                 (&cs_native4k_cache_hits != nullptr) ? cs_native4k_cache_hits : 0UL,
+                 (&cs_native4k_cache_misses != nullptr) ? cs_native4k_cache_misses : 0UL,
+                 (&cs_native4k_cache_writes != nullptr) ? cs_native4k_cache_writes : 0UL);
+        tx_enqueue_str(c, pline);
+        snprintf(pline, sizeof(pline),
+                 "PROF_WIFI scan_throttled=%u scan_air=%u rx=%u tx=%u\r\n",
+                 (&enuma_wifi_scan_throttled != nullptr) ? __atomic_load_n(&enuma_wifi_scan_throttled, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_wifi_scan_air != nullptr) ? __atomic_load_n(&enuma_wifi_scan_air, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_wifi_rx_frames != nullptr) ? __atomic_load_n(&enuma_wifi_rx_frames, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_wifi_tx_frames != nullptr) ? __atomic_load_n(&enuma_wifi_tx_frames, __ATOMIC_RELAXED) : 0u);
+        tx_enqueue_str(c, pline);
+        snprintf(pline, sizeof(pline),
+                 "PROF_DDR boost_votes=%u active=%u\r\nPROF_UFS async_r=%u async_w=%u async_pk=%u bounce=%u\r\n=== END PROF ===\r\n",
+                 (&enuma_ddr_boost_votes != nullptr) ? __atomic_load_n(&enuma_ddr_boost_votes, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_ddr_boost_active != nullptr) ? __atomic_load_n(&enuma_ddr_boost_active, __ATOMIC_RELAXED) : 0u,
+                 (&native_ufs_async_reads != nullptr) ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0u,
+                 (&native_ufs_async_writes != nullptr) ? __atomic_load_n(&native_ufs_async_writes, __ATOMIC_RELAXED) : 0u,
+                 (&native_ufs_async_peak != nullptr) ? __atomic_load_n(&native_ufs_async_peak, __ATOMIC_RELAXED) : 0u,
+                 (&native_ufs_bounce_ops != nullptr) ? __atomic_load_n(&native_ufs_bounce_ops, __ATOMIC_RELAXED) : 0u);
+        tx_enqueue_str(c, pline);
     } else if (strcmp(cmd, "help") == 0) {
         tx_enqueue_str(c, "commands: ping | status | batt | torch [0..1000] | bt | psci [0..4] | dpu | fps | fps-reset | gpu | wifi | bb | audio | audio-retry | audio-tone | orient <1..4|auto> | rtc | rtc-set <epoch> | tap | swipe | key | snap [preview|full] | ls | cat | klog | trace-start | trace-stop | trace-dump | fw-open | fw-hex | fw-close | temp | crash | fastboot | reboot-fastboot | reboot | help\r\n");
     } else if (cmd[0] != '\0') {

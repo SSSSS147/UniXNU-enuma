@@ -57,6 +57,12 @@ static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "scan
 
 extern "C" void enuma_wifi_logf(int level, const char *fmt, ...);
 extern "C" void enuma_wifi_wake(void);
+extern "C" {
+volatile uint32_t enuma_wifi_scan_throttled = 0u;
+volatile uint32_t enuma_wifi_scan_air = 0u;
+volatile uint32_t enuma_wifi_rx_frames = 0u;
+volatile uint32_t enuma_wifi_tx_frames = 0u;
+}
 
 #define SIOCSA80211 0x802869c8UL
 #define SIOCGA80211 0xc02869c9UL
@@ -83,7 +89,7 @@ enum {
     kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43,
     kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86,
     kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207,
-    kHwSupportedChannels = 254, kNss = 353, kAbortScan = 382,
+    kHwSupportedChannels = 254, kNss = 353, kAbortScan = 382, kEventFilter = 564,
 };
 enum { kScanTypeCached = 3 };
 enum {
@@ -133,6 +139,7 @@ bool gLinkSuppressed;
 bool gKeyed;
 uint32_t gRxFrames, gRxErrors, gTxRefused;
 uint32_t gIoctlCount, gScanReqCount, gScanResultCount;
+static uint32_t gEventFilterMask = 0u;
 uint32_t gLogged[512 / 32];
 struct FrameKinds {
     uint32_t arp, ip4, dhcp, dns, tcp, tcp_syn, tcp_synack, icmp, ip6, other;
@@ -975,7 +982,8 @@ int apple80211(bool set, apple80211req &rq) {
             uint64_t nowNs = 0u;
             absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
             const bool ioRecent = (lastIo != 0u) && (nowNs >= lastIo ? (nowNs - lastIo) < 5000000000ULL : true);
-            if (link == ShengWifiLinkUp && heldAny && (ioRecent || pktsSinceAir >= 16u)) {
+            if (link == ShengWifiLinkUp && heldAny && (ioRecent || pktsSinceAir >= 16u) && !wantSsid) {
+                __atomic_add_fetch(&enuma_wifi_scan_throttled, 1u, __ATOMIC_RELAXED);
                 if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
                 gScanning = 1;
                 *scan_cursor_for_self(now) = 0u;
@@ -989,6 +997,9 @@ int apple80211(bool set, apple80211req &rq) {
             scan_cursors_reset_all();
             sLastAirScanRx = curRx;
             sLastAirScanTx = curTx;
+            __atomic_add_fetch(&enuma_wifi_scan_air, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&enuma_wifi_rx_frames, curRx, __ATOMIC_RELAXED);
+            __atomic_store_n(&enuma_wifi_tx_frames, curTx, __ATOMIC_RELAXED);
             const int result = nw_wifi_scan_frequencies(
                 wantSsid, wantSsidLen,
                 frequencies ? mhz : nullptr, frequencies);
@@ -1071,6 +1082,14 @@ int apple80211(bool set, apple80211req &rq) {
         case kAuthType:
         case kCipherKey:
         case kAbortScan:
+        case kEventFilter:
+            if (type == kEventFilter && rq.req_data != 0 && rq.req_len >= sizeof(uint32_t)) {
+                uint32_t mask = 0u;
+                if (copy_in(rq, &mask, sizeof(mask)) == 0) {
+                    gEventFilterMask = mask;
+                }
+            }
+            return 0;
         case 365:
         case 383:
         case 470:
@@ -1095,6 +1114,8 @@ int apple80211(bool set, apple80211req &rq) {
         return copy_out(rq, w, 16);
     case kPowerSave:
         return answer_value(rq, gPowerSaveMode);
+    case kEventFilter:
+        return answer_value(rq, gEventFilterMask);
     case kCardCaps:
         sheng_wifi_caps_fill(out.raw);
         return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);

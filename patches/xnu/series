@@ -16,3 +16,5 @@ enuma-sandbox-anisette-ro.patch
 arm64-user-ssbs-default.patch
 arm64-commpage-crypto-from-isar0.patch
 enuma-perf-strip-dev-lse.patch
+enuma-4k-kernel-stack-32k.patch
+enuma-sandbox-metal-cache.patch

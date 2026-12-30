@@ -37,6 +37,7 @@ def stage(text):
         "#include <sys/codesign.h>\n",
         "#include <sys/codesign.h>\n"
         "#include \"EnumaWeChatTramp4k.h\"\n"
+        "#include \"EnumaCs4kCache.h\"\n"
         "extern void appsync_trust_user_code(struct vnode *vp, const uint8_t cdhash[20], uint8_t hash_type);\n"
         "static int enuma_wechat_tramp4k_en = 1;\n"
         "static uint32_t enuma_wechat_tramp4k_ubc_seen = 0;\n"
@@ -113,6 +114,9 @@ def stage(text):
         text,
         "uint64_t cs_native4k_read_ticks = 0, cs_native4k_hash_ticks = 0, cs_native4k_bytes = 0;\n",
         "unsigned long cs_native4k_parallel_blobs = 0;\n"
+        "unsigned long cs_native4k_cache_hits = 0;\n"
+        "unsigned long cs_native4k_cache_misses = 0;\n"
+        "unsigned long cs_native4k_cache_writes = 0;\n"
         "uint64_t cs_native4k_read_ticks = 0, cs_native4k_hash_ticks = 0, cs_native4k_wall_ticks = 0, cs_native4k_bytes = 0;\n"
         "extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);\n"
         "extern kern_return_t thread_terminate(thread_t thread);\n"
@@ -121,7 +125,7 @@ def stage(text):
         "#define CS_NATIVE4K_CHUNK (1024 * 1024)\n"
         "#endif\n"
         "#ifndef CS_NATIVE4K_UNCACHED\n"
-        "#define CS_NATIVE4K_UNCACHED (32 * 1024 * 1024)\n"
+        "#define CS_NATIVE4K_UNCACHED (256 * 1024 * 1024)\n"
         "#endif\n"
         "struct cs_native4k_pass {\n"
         "\tvnode_t                 vp;\n"
@@ -358,6 +362,13 @@ def stage(text):
         "out:\n\tkfree_data(buffer, CS_NATIVE4K_CHUNK);\n",
         "out:\n\t(void)buffer;\n",
     )
+    # Raise CS_NATIVE4K_UNCACHED threshold from 32 MiB to 256 MiB so large 3rd-party
+    # Mach-O binaries stay in page cache for dyld instead of double-reading from UFS.
+    text = replace_once(
+        text,
+        "#define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)",
+        "#define CS_NATIVE4K_UNCACHED    (256 * 1024 * 1024)",
+    )
     return text
 
 
@@ -396,6 +407,7 @@ def build(headers, output):
         stage_report((PACKAGE / "EnumaFixupReport.inc").read_text()))
     shutil.copyfile(PACKAGE / "EnumaFixupDiag.inc", source.parent / "EnumaFixupDiag.inc")
     shutil.copyfile(PACKAGE / "compat/EnumaWeChatTramp4k.h", source.parent / "EnumaWeChatTramp4k.h")
+    shutil.copyfile(PACKAGE / "compat/EnumaCs4kCache.h", source.parent / "EnumaCs4kCache.h")
     cwd, argv = kdebug.command(header_dir, source, output / "ubc_subr.o")
     argv.extend(("-D", "XNU_NATIVE_CS_HASH_CACHE=1",
                  "-iquote", str(header_dir / "source/bsd/kern")))

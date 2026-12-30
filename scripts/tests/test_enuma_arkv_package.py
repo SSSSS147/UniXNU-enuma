@@ -95,17 +95,17 @@ class ArkvPackageTests(unittest.TestCase):
         self.assertIn({"node": "ramdisk", "kind": "generated"}, nodes["bootimg"]["inputs"])
         paths = [item["path"] for name in ("payload", "ramdisk", "bootimg")
                  for item in nodes[name]["inputs"] if "path" in item]
-        self.assertIn("out/apple-inputs/data.ls-dirs-20261201.dbr", paths)
+        self.assertIn("out/apple-inputs/data.ls-dirs-210g.dbr", paths)
         self.assertIn({"path": "profiles/enuma/adt-arkv.toml", "kind": "source"},
                       nodes["payload"]["inputs"])
         self.assertFalse(any(path.endswith(("boot.img", "payload.img")) for path in paths))
         seed = next(item for item in nodes["payload"]["inputs"]
-                    if item.get("path") == "out/apple-inputs/data.ls-dirs-20261201.dbr")
+                    if item.get("path") == "out/apple-inputs/data.ls-dirs-210g.dbr")
         self.assertEqual(seed["kind"], "external")
         self.assertEqual(seed["origin"], "external-input")
         self.assertEqual(set(seed["provenance"]), {"source", "generation", "irreproducible"})
         self.assertTrue(all(value.strip() for value in seed["provenance"].values()))
-        self.assertEqual(seed["sha256"], "3e3778d52cc05355dc72a4f8ea1be8f979e74975eb7dc292d3654bf686caeab5")
+        self.assertEqual(seed["sha256"], "cd7d5ddb036ff1f1ac4364c1abb5d7a79b5b1c3b1eca6859000c8b2eb798010e")
         self.assertIn("2026-11-27", nodes["payload"]["_comment"])
 
     def test_payload_context_uses_the_seed_and_target_profile(self):
@@ -155,6 +155,7 @@ class ArkvPackageTests(unittest.TestCase):
         payload = ("import argparse,hashlib,pathlib;"
                    "p=argparse.ArgumentParser();p.add_argument('out');p.add_argument('base');"
                    "p.add_argument('--adt-random-file');p.add_argument('--adt-random-sha256');"
+                   "p.add_argument('--metal-backend', default='native');"
                    "a=p.parse_args();seed=pathlib.Path(a.adt_random_file).read_bytes();"
                    "assert hashlib.sha256(seed).hexdigest()==a.adt_random_sha256;"
                    "pathlib.Path(a.out).write_bytes(pathlib.Path(a.base).read_bytes()+seed)")

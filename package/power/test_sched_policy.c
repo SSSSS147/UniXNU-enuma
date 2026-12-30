@@ -199,6 +199,23 @@ static void test_heavy_framing_and_conn_tg(void)
     printf("PASS: test_heavy_framing_and_conn_tg\n");
 }
 
+static void test_ddr_bw_hold(void)
+{
+    uint64_t hold = 0ULL;
+    assert(!enuma_ddr_bw_should_boost(false, false, false, 1000ULL, &hold));
+    assert(enuma_ddr_bw_should_boost(false, false, true, 1000ULL, &hold));
+    assert(hold == 1000ULL + ENUMA_DDR_BURST_HOLD_NS);
+    assert(enuma_ddr_bw_should_boost(false, false, false, 1000ULL + ENUMA_DDR_BURST_HOLD_NS - 1ULL, &hold));
+    assert(!enuma_ddr_bw_should_boost(false, false, false, 1000ULL + ENUMA_DDR_BURST_HOLD_NS, &hold));
+    assert(enuma_ddr_bw_should_boost(false, false, true, 5000ULL, &hold));
+    assert(!enuma_ddr_bw_should_boost(false, true, false, 5100ULL, &hold));
+    assert(hold == 0ULL);
+    assert(enuma_ddr_bw_should_boost(false, false, true, 6000ULL, &hold));
+    assert(!enuma_ddr_bw_should_boost(true, false, true, 6100ULL, &hold));
+    assert(hold == 0ULL);
+    printf("PASS: test_ddr_bw_hold\n");
+}
+
 int main(void)
 {
     test_dual_gate_and_panel_dark();
@@ -207,6 +224,7 @@ int main(void)
     test_work_interval_helpers();
     test_gpu_lease_seqlock();
     test_heavy_framing_and_conn_tg();
+    test_ddr_bw_hold();
     printf("ALL SCHED POLICY TESTS PASS\n");
     return 0;
 }

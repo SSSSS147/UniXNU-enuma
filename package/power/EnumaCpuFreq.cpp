@@ -31,6 +31,7 @@ extern "C" volatile uint64_t enuma_wi_overrun_until_ns = 0ULL;
 extern "C" volatile uint32_t enuma_wi_overruns = 0u;
 extern "C" void enuma_cpufreq_kick(void);
 extern "C" void enuma_gpu_dcvs_kick(void) __attribute__((weak_import));
+extern "C" int enuma_ddr_bw_set_level(uint32_t high) __attribute__((weak_import));
 
 static struct enuma_wi_frame_tracker g_enuma_wi_tracker = {};
 static volatile uint32_t g_ui_quantum_expiries = 0u;
@@ -546,6 +547,20 @@ static void cpufreq_worker(void *, wait_result_t)
                                       !frame_floor && !wifi_active && (idle_drop_ms > 0u) &&
                                       (__atomic_load_n(&native_adreno_metal_diag.inflight, __ATOMIC_RELAXED) == 0u) &&
                                       (last_activity_ns == 0ULL || (now_ns > last_activity_ns && (now_ns - last_activity_ns) >= idle_drop_ns));
+        /* Dynamic LPDDR5/LLCC (MC0/SH0) 960 ms burst hold: raise during interactive/GPU/launch bursts,
+         * drop to low-power tier when screen is off or desktop is bright-idle. */
+        if (&enuma_ddr_bw_set_level != nullptr) {
+            static uint64_t s_ddr_hold_until_ns = 0ULL;
+            static uint32_t s_ddr_last_want = 0xFFFFFFFFu;
+            const bool ddr_burst = !screen_off && (boot_boost || full_boost || frame_activity || venus_playing);
+            const uint32_t ddr_want = enuma_ddr_bw_should_boost(
+                screen_off, bright_idle_drop, ddr_burst, now_ns, &s_ddr_hold_until_ns) ? 1u : 0u;
+            if (ddr_want != s_ddr_last_want) {
+                if (enuma_ddr_bw_set_level(ddr_want) == 0) {
+                    s_ddr_last_want = ddr_want;
+                }
+            }
+        }
 
         // Sample per-CPU busy/idle ticks over max(win64ms, fast16ms) sliding windows.
         uint32_t cpu_util_pm[8] = {};

@@ -12,13 +12,13 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 | Target OS | iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) |
 | Display | 11" IPS LCD, `1600×2560` @ 120 Hz (`800×1280` pt) |
 | Memory / Storage | 8 GiB LPDDR5 / 256 GiB UFS 3.1 |
-| Current Image | `out/current/bootimg-0.bin` (`174.09 MiB`, limit `<= 176 MiB`) |
+| Current Image | `out/current/bootimg-0.bin` (`174.08 MiB`, limit `<= 176 MiB`) |
 | Porting Record | [`porting.toml`](porting.toml) (14 official UniXNU areas) |
 
 ## Subsystem Support Status
 | Subsystem | Status | Notes |
 | --- | --- | --- |
-| Boot / UEFI / SMP | `device-verified` | `uefi-enuma` + `DarwinBoot`, 8-core SMP, 8-core parallel `cs_native4k_pass` (`~49.6s` wall, `+35.2–35.6s` XNU), PSCI idle/sleep/wake, `Ramoops` `ULOG` snapshot |
+| Boot / UEFI / SMP | `device-verified` | `uefi-enuma` + `DarwinBoot`, 8-core SMP, 8-core parallel `cs_native4k_pass` (`~49.6s` wall, `+35.2–35.6s` XNU), PSCI idle/sleep/wake, `Ramoops` `ULOG v2` snapshot |
 | Display (DPU 6.0) | `device-verified` | `1600×2560` @ 120 Hz zero-copy DPU direct scan + UBWC 4.0, adaptive refresh, KTZ8866 backlight |
 | GPU (Adreno 650) | `device-verified` | `NativeMetal` (`feat/enuma-a650 @ edba70a`), UBWC 4.0 rotated twin (`~119 fps` home/CC), `pso-v2` disk cache, LLCC + IFPC, 7,642 precompiled `.metallib` entries |
 | Storage (UFS 3.1) | `device-verified` | Persistent `userdata` root, HS-Gear3 ×2 (`maxG=3/3`) + WriteBooster (`wb=1`), 31-slot non-blocking async queue (`r4k1=13,377 IOPS`, `seq8=679.0 MB/s`, `r4k16=69.6k–69.9k IOPS`, `err=0`, `sense=0x0`, `irq/op<=0.97`) |
@@ -28,9 +28,9 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 | Audio | `device-verified` | 8× CS35L41 + Halo DSP, Q30 HPF/DRC guard, `audio_spin` rotation, DMIC capture |
 | Video Decode (Venus) | `device-verified` | H.264/HEVC HW decode (`vt-direct=1`), WC/NC HFI queues + `dc civac` broadcast (zero green frames) |
 | Power / Battery | `device-verified` | Native `AppleSmartBattery` + `PerfPowerServices`, PM8150B PD PHY, thermal/CPUfreq governor, auto-lock/wake |
-| Camera | `device-verified` (Ph 1/2) | PM8008 + CCI real IDs (OV8856 front / OV50C40 rear), front RAW10 live frame capture to `pil_cdsp_region`; `Camera.app` bridge pending |
+| Camera | `device-verified` (Ph 1/2/C5–C7) | PM8008 + CCI real IDs (OV8856 front / OV50C40 rear), front RAW10 live capture, `enuma-camerad` CMIOExtension (`420f` BT.601, zero green tint) |
 | App Store / iCloud | `device-verified` | FairPlay `auto_enroll` + kernel page-decryption pager + `passd` hook |
-| Cellular (SDX55M 5G) | `implemented` | Opt-in (`enuma-baseband=0`), host C unit tests passing |
+| Cellular (SDX55M 5G) | `device-verified` (opt-in) | Opt-in (`enuma-baseband=0`), AMSS `M0` + `QRTR v2` + 9/9 QMI services + GNSS probe verified on device |
 
 ## Repository Structure
 - `UniXNU-enuma` (this repo) — board config, XNU patches, drivers, `buildkit` profile, CI
@@ -39,7 +39,7 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 
 ## Quick Verification & Build
 ```bash
-# Host C11 ASan+UBSan unit tests (25 suites, zero proprietary files)
+# Host C11 ASan+UBSan unit tests (28 suites, zero proprietary files)
 bash scripts/run_host_c_tests.sh
 
 # Official UniXNU porting record check
@@ -74,3 +74,4 @@ fastboot -s <serial> boot out/current/bootimg-0.bin
 - [`docs/data-seed-macos-vm-procedure.md`](docs/data-seed-macos-vm-procedure.md) — Data seed reproduction guide
 - [`docs/goal-bili-4k-camera-20261228-observation.md`](docs/goal-bili-4k-camera-20261228-observation.md) — prior device verification log
 - [`docs/goal-ci-wechat-boot-ufs-cam-20261229-observation.md`](docs/goal-ci-wechat-boot-ufs-cam-20261229-observation.md) — 2026-12-29 CI, WeChat, boot time, UFS 3.1, and camera bridge observation log
+- [`docs/4k-perf-proving-ground-wave1-20261230-observation.md`](docs/4k-perf-proving-ground-wave1-20261230-observation.md) — 2026-12-30 `#64` Wave 1 profiler, 32 KiB kernel stack, DDR hold, Venus probe civac, Wi-Fi 564 & `#23` sync observation log

@@ -1,0 +1,23 @@
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1676,6 +1676,19 @@
+ 			return 0;
+ 		}
+ 	}
++	/*
++	 * enuma: allow container-sandboxed apps and cross-UID daemons read/write
++	 * access to the shared NativeMetal shader cache subtree and cs4k cache.
++	 */
++	if (vp != NULL) {
++		char path[128];
++		int pathlen = (int)sizeof(path);
++		if (vn_getpath(vp, path, &pathlen) == 0 &&
++		    (strncmp(path, "/private/var/mobile/Library/Caches/com.nativeadreno.metal", 57) == 0 ||
++		     strncmp(path, "/private/var/db/cs4k", 20) == 0)) {
++			return 0;
++		}
++	}
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);

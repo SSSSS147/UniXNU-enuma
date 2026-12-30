@@ -1246,7 +1246,13 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer,
             slot.length = len;
             slot.user = vb->plane.m;
             slot.mapped = true;
-            enuma_venus_dcache_sync_desc(memory, 0, slot.length);
+            /* Only invalidate the 192 B zero-frame probe regions (full sync opt-in via enuma-venus-fullsync=1). */
+            uint64_t y_bytes = static_cast<uint64_t>(s->cap_stride) * static_cast<uint64_t>(s->cap_h_align);
+            if (enuma_venus_dcache_inv_probe_desc(memory, y_bytes, slot.length) != 0) {
+                unmap_ext_slot(slot);
+                IOLockUnlock(g_media_lock);
+                return 14;
+            }
         }
         int rc = 0;
         if (s->cap_streaming && !slot.queued) {
