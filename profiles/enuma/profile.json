@@ -5405,7 +5405,7 @@
         {
           "path": "package/camera/EnumaCameraDriver.cpp",
           "kind": "source",
-          "sha256": "3b01b57f43303f1f08e32c4ef8977b3f8e6c680dc985129cff03d98c4aebf64a"
+          "sha256": "26ddb6f497784a42cfc705554d4c95c4a2a0139c93bc22281ce8903dd621de90"
         },
         {
           "path": "package/video/EnumaVenusCore.h",
@@ -5629,6 +5629,11 @@
           "path": "profiles/enuma/xnu-compile-flags.py",
           "kind": "source",
           "sha256": "55ffda729f6292f6a169429af236769e1b93f4d776b242520c22297db62065c8"
+        },
+        {
+          "path": "package/camera/Ov50c40Init.h",
+          "kind": "source",
+          "sha256": "578067c6daf0290b490acecc07adf9bbbb39e2796cc7b39863c01fddc0e1c7c4"
         }
       ],
       "outputs": [

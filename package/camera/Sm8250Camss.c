@@ -378,6 +378,59 @@ int sm8250_csiphy_init(struct sm8250_csiphy *phy, uint8_t phy_id,
     phy->io.wr32(phy->io.ctx, CSIPHY_COMMON_MODE_CFG,
                  (cfg->mode == SM8250_CSIPHY_CPHY_3PHASE) ? CSIPHY_MODE_CPHY_3PHASE
                                                           : CSIPHY_MODE_DPHY);
+    if (cfg->mode == SM8250_CSIPHY_CPHY_3PHASE) {
+        phy->io.wr32(phy->io.ctx, CSIPHY_COMMON_CTRL0, 0x03u);
+        mmio_delay(&phy->io, 1000u);
+        phy->io.wr32(phy->io.ctx, CSIPHY_COMMON_CTRL0, CSIPHY_CTRL0_CPHY_ENABLE);
+
+        // Configure SM8250 v1.2.1 3-phase C-PHY trios (cam_csiphy_1_2_1_hwreg.h).
+        for (uint8_t t = 0u; t < cfg->num_lanes; t++) {
+            uint32_t b = 0x0100u + ((uint32_t)t * CSIPHY_LANE_STRIDE);
+            uint32_t aux = 0x0980u + ((uint32_t)t * 0x0100u);
+            phy->io.wr32(phy->io.ctx, aux + 0x10u, 0x00u);
+            phy->io.wr32(phy->io.ctx, aux + 0x14u, 0x00u);
+            phy->io.wr32(phy->io.ctx, aux + 0x18u, 0x00u);
+            phy->io.wr32(phy->io.ctx, aux + 0x10u, 0x08u);
+            phy->io.wr32(phy->io.ctx, aux + 0x14u, 0x08u);
+            phy->io.wr32(phy->io.ctx, aux + 0x18u, 0x1Au);
+            phy->io.wr32(phy->io.ctx, aux + 0x0Cu, 0xAFu);
+            mmio_delay(&phy->io, 1000u);
+            phy->io.wr32(phy->io.ctx, b + 0x5Cu, 0x46u);
+            phy->io.wr32(phy->io.ctx, b + 0x68u, 0xA0u);
+            phy->io.wr32(phy->io.ctx, b + 0x04u, 0x06u);
+            phy->io.wr32(phy->io.ctx, b + 0x0Cu, phy->settle_cnt);
+            phy->io.wr32(phy->io.ctx, b + 0x08u, 0x00u);
+            phy->io.wr32(phy->io.ctx, b + 0x14u, 0x20u);
+            phy->io.wr32(phy->io.ctx, b + 0x50u, 0x00u);
+            phy->io.wr32(phy->io.ctx, b + 0x88u, 0x00u);
+            phy->io.wr32(phy->io.ctx, b + 0x8Cu, 0x7Fu);
+            phy->io.wr32(phy->io.ctx, b + 0x90u, 0x7Fu);
+            phy->io.wr32(phy->io.ctx, b + 0x18u, 0x3Eu);
+            phy->io.wr32(phy->io.ctx, b + 0x1Cu, 0x41u);
+            phy->io.wr32(phy->io.ctx, b + 0x20u, 0x41u);
+            phy->io.wr32(phy->io.ctx, b + 0x24u, 0x7Fu);
+            phy->io.wr32(phy->io.ctx, b + 0x28u, 0x00u);
+            phy->io.wr32(phy->io.ctx, b + 0x2Cu, 0x00u);
+            phy->io.wr32(phy->io.ctx, b + 0x60u, 0x02u);
+            phy->io.wr32(phy->io.ctx, b + 0xCCu, 0x41u);
+            phy->io.wr32(phy->io.ctx, b + 0xDCu, 0x50u);
+            phy->io.wr32(phy->io.ctx, aux + 0x04u, 0x20u);
+            phy->io.wr32(phy->io.ctx, aux + 0x08u, 0x05u);
+            phy->io.wr32(phy->io.ctx, aux + 0x00u, 0x60u);
+            phy->io.wr32(phy->io.ctx, aux + 0x2Cu, 0x35u);
+            phy->io.wr32(phy->io.ctx, aux + 0x30u, 0x01u);
+            phy->io.wr32(phy->io.ctx, CSIPHY_COMMON_CTRL0, CSIPHY_CTRL0_CPHY_ENABLE);
+            phy->io.wr32(phy->io.ctx, CSIPHY_COMMON_CFG_DONE, 0x01u);
+        }
+
+        // 4. Mask PHY IRQs (offsets 0x82C..0x854).
+        for (uint32_t n = 11u; n < 22u; n++) {
+            phy->io.wr32(phy->io.ctx, 0x800u + 4u * n, 0u);
+        }
+
+        phy->streaming = true;
+        return CAMSS_OK;
+    }
     phy->io.wr32(phy->io.ctx, CSIPHY_COMMON_CTRL0, 0u);
 
     // 3. Configure SM8250 gen2 data lanes (0..3) and clock lane (0x700 + 0xC80).

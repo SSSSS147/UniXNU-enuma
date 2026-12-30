@@ -158,6 +158,7 @@ extern "C" void enuma_aks_get_call_diag(uint64_t out_masks[2], uint32_t out_u32[
 extern "C" void enuma_aks_get_ext_diag(uint64_t *acm_mask, uint32_t out_u32[8]) __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_cap_diag[12] __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_cam_rear_cap_diag[12] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_cam_c5_diag[16] __attribute__((weak_import));
 extern "C" uint64_t compressor_pool_size __attribute__((weak_import));
 extern "C" uint32_t compressor_thrashing_threshold_per_10msecs __attribute__((weak_import));
@@ -3330,6 +3331,20 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                          enuma_cam_cap_diag[9], enuma_cam_cap_diag[10],
                          enuma_cam_cap_diag[11] & 0xFFFFFFu,
                          (enuma_cam_cap_diag[11] >> 24) & 0xFFu);
+                tx_enqueue_str(c, line);
+            }
+            if (&enuma_cam_rear_cap_diag) {
+                snprintf(line, sizeof(line),
+                         "CAM_REAR_CAP st=%d pll0=0x%08x refgen=0x%08x csid=0x%08x rxirq=0x%08x pkts=%u ecc=0x%x crc=%u hdr=0x%08x ife=0x%08x irq=0x%08x nz=%u mmm=0x%06x fsr=0x%x\r\n",
+                         static_cast<int32_t>(enuma_cam_rear_cap_diag[0]),
+                         enuma_cam_rear_cap_diag[1], enuma_cam_rear_cap_diag[2],
+                         enuma_cam_rear_cap_diag[3], enuma_cam_rear_cap_diag[4],
+                         enuma_cam_rear_cap_diag[5], enuma_cam_rear_cap_diag[6] & 0xFFFFu,
+                         (enuma_cam_rear_cap_diag[6] >> 16) & 0xFFFFu,
+                         enuma_cam_rear_cap_diag[7], enuma_cam_rear_cap_diag[8],
+                         enuma_cam_rear_cap_diag[9], enuma_cam_rear_cap_diag[10],
+                         enuma_cam_rear_cap_diag[11] & 0xFFFFFFu,
+                         (enuma_cam_rear_cap_diag[11] >> 24) & 0xFFu);
                 tx_enqueue_str(c, line);
             }
             if (&enuma_cam_c5_diag) {

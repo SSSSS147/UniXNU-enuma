@@ -195,8 +195,9 @@ int sm8250_cci_write_table(struct sm8250_cci *cci, uint8_t master, uint8_t slave
 
 #define CSIPHY_CTRL0_SW_RESET           (1u << 0)
 #define CSIPHY_CTRL0_ENABLE             (1u << 1)
+#define CSIPHY_CTRL0_CPHY_ENABLE        0x0Eu
 #define CSIPHY_MODE_DPHY                0x02u
-#define CSIPHY_MODE_CPHY_3PHASE         0x01u
+#define CSIPHY_MODE_CPHY_3PHASE         0x52u
 #define CSIPHY_LN_CPHY_3PHASE_EN        (1u << 0)
 
 enum sm8250_csiphy_mode {

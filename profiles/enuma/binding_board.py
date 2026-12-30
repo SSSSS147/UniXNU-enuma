@@ -135,6 +135,7 @@ def build_board(output, record, headers):
     shutil.copyfile(camera_dir / "EnumaCameraSensor.h", out / "EnumaCameraSensor.h")
     shutil.copyfile(camera_dir / "EnumaCameraAbi.h", out / "EnumaCameraAbi.h")
     shutil.copyfile(camera_dir / "EnumaCameraDemosaic.h", out / "EnumaCameraDemosaic.h")
+    shutil.copyfile(camera_dir / "Ov50c40Init.h", out / "Ov50c40Init.h")
     shutil.copyfile(video_dir / "EnumaVenusCore.h", out / "EnumaVenusCore.h")
     shutil.copyfile(video_dir / "EnumaVenus.h", out / "EnumaVenus.h")
     shutil.copyfile(video_dir / "EnumaVenusTestFrame.h", out / "EnumaVenusTestFrame.h")

@@ -871,6 +871,53 @@ static void test_phase3_ring_and_demosaic(void) {
     printf("[PASS] test_phase3_ring_and_demosaic\n");
 }
 
+static void test_ov50c40_rear_cphy_and_demosaic(void) {
+    // 1. SM8250 CSIPHY v1.2.1 3-phase C-PHY (CSIPHY1, 3 trios) register verification
+    struct mock_mmio_block mmio = { .size = SM8250_CSIPHY_SIZE };
+    struct sm8250_mmio_ops ops = { &mmio, mock_block_rd32, mock_block_wr32, mock_delay_noop };
+    struct sm8250_csiphy phy;
+    struct sm8250_csiphy_cfg cfg = { SM8250_CSIPHY_CPHY_3PHASE, 3u, 1010u, 0u };
+    assert(sm8250_csiphy_init(&phy, 1u, &ops, &cfg) == CAMSS_OK);
+    assert(phy.streaming);
+    assert(mmio.regs[CSIPHY_COMMON_MODE_CFG / 4u] == 0x52u);
+    assert(mmio.regs[CSIPHY_COMMON_CTRL0 / 4u] == 0x0Eu);
+    assert(mmio.regs[CSIPHY_COMMON_CFG_DONE / 4u] == 0x01u);
+    assert(mmio.regs[0x010Cu / 4u] == phy.settle_cnt);
+    assert(mmio.regs[0x030Cu / 4u] == phy.settle_cnt);
+    assert(mmio.regs[0x050Cu / 4u] == phy.settle_cnt);
+    assert(sm8250_csiphy_deinit(&phy) == CAMSS_OK);
+
+    // 2. OV50C40 4096x3072 RAW10 stride, pool fit, and 1-slot tear-free ring selector
+    const uint32_t stride = sm8250_raw10_stride_bytes(ENUMA_CAMERA_REAR_WIDTH);
+    assert(stride == ENUMA_CAMERA_REAR_STRIDE);
+    assert(stride == 5120u);
+    const uint32_t fbytes = sm8250_raw10_frame_bytes(ENUMA_CAMERA_REAR_WIDTH, ENUMA_CAMERA_REAR_HEIGHT);
+    assert(fbytes == 15728640u);
+    assert(fbytes <= ENUMA_CAMERA_FRAME_POOL_BYTES);
+    assert(enuma_cam_ring_pick_next_slot(ENUMA_CAMERA_REAR_BUFFERS, ENUMA_CAM_SLOT_NONE, ENUMA_CAM_SLOT_NONE) == 0u);
+    assert(enuma_cam_ring_pick_next_slot(ENUMA_CAMERA_REAR_BUFFERS, 0u, 0u) == ENUMA_CAM_SLOT_NONE);
+    assert(enuma_cam_ring_pick_next_slot(ENUMA_CAMERA_REAR_BUFFERS, 0u, ENUMA_CAM_SLOT_NONE) == 0u);
+
+    // 3. Full-size 4096x3072 RAW10 -> 1280x720 NV12 ASan+UBSan bounds & neutral color test
+    uint8_t *raw = (uint8_t *)calloc((size_t)ENUMA_CAMERA_REAR_HEIGHT, stride);
+    uint8_t *out_y = (uint8_t *)calloc(1280u * 720u, 1u);
+    uint8_t *out_uv = (uint8_t *)calloc(1280u * 360u, 1u);
+    assert(raw && out_y && out_uv);
+    memset(raw, 0x80u, (size_t)ENUMA_CAMERA_REAR_HEIGHT * stride);
+    EnumaCamTone tone;
+    memset(&tone, 0, sizeof(tone));
+    assert(enuma_cam_raw10_to_nv12(raw, stride,
+                                   ENUMA_CAMERA_REAR_WIDTH, ENUMA_CAMERA_REAR_HEIGHT,
+                                   ENUMA_CAM_BAYER_BGGR,
+                                   out_y, 1280u, out_uv, 1280u, 1280u, 720u, &tone) == 0);
+    assert(out_y[0] > 0u && out_y[0] < 255u);
+    assert(out_uv[0] == 128u && out_uv[1] == 128u);
+    free(out_uv);
+    free(out_y);
+    free(raw);
+    printf("[PASS] test_ov50c40_rear_cphy_and_demosaic\n");
+}
+
 int main(void) {
     test_pm8008_regulator();
     test_sm8250_cci();
@@ -878,6 +925,7 @@ int main(void) {
     test_front_and_rear_cameras_h6isp();
     test_error_and_rollback_paths();
     test_phase3_ring_and_demosaic();
-    printf("ALL 6 CAMERA TEST SUITES PASSED!\n");
+    test_ov50c40_rear_cphy_and_demosaic();
+    printf("ALL 7 CAMERA TEST SUITES PASSED!\n");
     return 0;
 }
