@@ -306,7 +306,7 @@ struct sdx55_qrtr_pkt {
     uint32_t payload_len;
 };
 
-#define SDX55_QRTR_MAX_SERVERS 64u
+#define SDX55_QRTR_MAX_SERVERS 128u
 struct sdx55_qrtr_server {
     uint32_t service;
     uint32_t version_instance;
@@ -316,6 +316,14 @@ struct sdx55_qrtr_server {
 };
 
 #define SDX55_SAHARA_MAX_LOGGED_IMAGES 16u
+#define SDX55_SAHARA_MAX_RETRIES       2u
+
+struct sdx55_sahara_retry_state {
+    uint32_t attempts;
+    uint32_t retries;
+    int last_rc;
+};
+
 struct sdx55_sahara_state {
     uint32_t mode;
     uint32_t active_image;
@@ -382,7 +390,11 @@ int sdx55_mhi_wait_exec_env(struct sdx55_mhi_modem *dev, enum sdx55_mhi_ee targe
                             unsigned timeout_polls);
 int sdx55_mhi_reenter_amss(struct sdx55_mhi_modem *dev, unsigned timeout_polls);
 int sdx55_mhi_is_syserr(const struct sdx55_mhi_modem *dev);
+void sdx55_mhi_poll_state(struct sdx55_mhi_modem *dev);
+uint32_t sdx55_mhi_read_status(const struct sdx55_mhi_modem *dev);
 int sdx55_bhi_load_image(struct sdx55_mhi_modem *dev, const void *image, size_t size);
+void sdx55_sahara_retry_init(struct sdx55_sahara_retry_state *st);
+int sdx55_sahara_retry_on_fail(struct sdx55_sahara_retry_state *st, int rc);
 int sdx55_sahara_handle_rx_stream(struct sdx55_mhi_modem *dev, const uint8_t *rx_buf, size_t rx_len,
                                   sdx55_sahara_read_fn read_image, void *read_ctx,
                                   sdx55_sahara_send_fn send_chunk, void *send_ctx,

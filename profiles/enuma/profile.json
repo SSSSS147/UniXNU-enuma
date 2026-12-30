@@ -10,7 +10,7 @@
     {
       "path": "board.toml",
       "sha256": "18a11776479bd738e48424516cb48ab817467e7618512ece03bd7d47dd85da09",
-      "bytes": 9601
+      "bytes": 9627
     },
     {
       "path": "candidates/shengufs-r64-source-20261129/Source/native/NativeUfs.cpp",
@@ -84,13 +84,13 @@
     },
     {
       "path": "package/gpu/EnumaGpuStage1.cpp",
-      "sha256": "fb2acf99b78468a50b20bba67c006c282928d8f2f4dec0aa81d7bc01bac46e78",
-      "bytes": 118757
+      "sha256": "5366767e6dc3dfbc1b3bc1f17f0c46ecb013844afdf2f4eb71ae809f026eb8d3",
+      "bytes": 121303
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "611924719cd1a3f7ab0943eac3e2741bd4305ee36d9cc0d73f4a6fa4156857d1",
-      "bytes": 199618
+      "sha256": "93b23dcd7cfd1cde5bda177912e9b18a546a01faf3a6d327f22f934b71313ffd",
+      "bytes": 207170
     },
     {
       "path": "package/usb/EnumaLastHangCore.h",
@@ -5256,12 +5256,12 @@
         {
           "path": "package/baseband/Sdx55QmiLoc.h",
           "kind": "source",
-          "sha256": "6a53d41abf04507cc92fbdae8f8e5bdd3f1dbb73dc805e2ec195298a55a7e51f"
+          "sha256": "2ee16f39d24e17b00543cf436ee982316a924b3ef7770d56675b3b10286456a0"
         },
         {
           "path": "package/baseband/Sdx55QmiLoc.c",
           "kind": "source",
-          "sha256": "221a167c3fdd6be94241cd9d0e84985c4015a6f29a55a83d5e1dcb114de60d04"
+          "sha256": "b72603196e49d964209be304dd59b4491912d8d171a106c42b5da064cb62c86a"
         }
       ],
       "outputs": [

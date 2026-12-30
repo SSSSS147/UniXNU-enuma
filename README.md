@@ -75,3 +75,4 @@ fastboot -s <serial> boot out/current/bootimg-0.bin
 - [`docs/goal-bili-4k-camera-20261228-observation.md`](docs/goal-bili-4k-camera-20261228-observation.md) — prior device verification log
 - [`docs/goal-ci-wechat-boot-ufs-cam-20261229-observation.md`](docs/goal-ci-wechat-boot-ufs-cam-20261229-observation.md) — 2026-12-29 CI, WeChat, boot time, UFS 3.1, and camera bridge observation log
 - [`docs/4k-perf-proving-ground-wave1-20261230-observation.md`](docs/4k-perf-proving-ground-wave1-20261230-observation.md) — 2026-12-30 `#64` Wave 1 profiler, 32 KiB kernel stack, DDR hold, Venus probe civac, Wi-Fi 564 & `#23` sync observation log
+- [`docs/baseband-sdx55m-phase3-20261230-observation.md`](docs/baseband-sdx55m-phase3-20261230-observation.md) — 2026-12-30 `#23` SDX55M Phase 3 CB7 coherent DMA, `IPCR` split ERs, `IP_HW0`, 9/9 QMI & `st=0xffffffff` Codex review observation log

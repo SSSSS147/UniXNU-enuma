@@ -41,12 +41,16 @@ extern "C" {
 // QMI read-only DMS / UIM / NAS probe message IDs.
 #define SDX55_DMS_MSG_GET_REV_ID          0x0023u
 #define SDX55_DMS_MSG_GET_OP_MODE         0x002Du
+#define SDX55_DMS_MSG_SET_OP_MODE         0x002Eu
+#define SDX55_DMS_OP_MODE_ONLINE          0u
 #define SDX55_UIM_MSG_GET_CARD_STATUS     0x002Fu
 #define SDX55_NAS_MSG_GET_SIGNAL_STRENGTH 0x0020u
 #define SDX55_NAS_MSG_GET_SERVING_SYSTEM  0x0024u
 
 // GNSS lease TTL (ms) before automatic stop when client stops heartbeating.
 #define SDX55_LOC_LEASE_TTL_MS            30000u
+#define SDX55_LOC_REG_AFW_TIMEOUT_MS      3000u
+#define SDX55_LOC_REG_BASIC_TIMEOUT_MS    5000u
 
 // QMI LOC status values (TLV 0x01 of POSITION_REPORT_IND).
 #define SDX55_LOC_SESS_STATUS_SUCCESS     0u
@@ -111,9 +115,15 @@ struct sdx55_loc_fsm {
     uint32_t afw_fallback;
     uint64_t last_heartbeat_ms;
     uint64_t start_time_ms;
+    uint64_t reg_sent_ms;
     uint32_t ttff_ms;
     uint32_t start_count;
     uint32_t stop_count;
+    uint32_t tx_cnt;
+    uint32_t resp_cnt;
+    uint32_t ind_cnt;
+    uint16_t last_msg_id;
+    uint16_t last_qmi_err;
     struct sdx55_gnss_fix fix;
 };
 
@@ -123,6 +133,9 @@ struct sdx55_probe_summary {
     uint32_t dms_rev_len;       // length only, never raw strings if sensitive
     uint32_t dms_op_mode_valid;
     uint8_t  dms_op_mode;       // 0=online, 1=LPM, etc.
+    uint32_t dms_set_op_sent;
+    uint32_t dms_set_op_resp;
+    uint16_t dms_set_op_err;
     uint32_t uim_status_valid;
     uint8_t  uim_card_present;  // 0=absent, 1=present
     uint8_t  uim_num_cards;
@@ -169,8 +182,11 @@ int sdx55_loc_format_diag(const struct sdx55_loc_fsm *fsm, char *out, size_t cap
 // --- Read-only redacted QMI DMS / UIM / NAS probe encoders & decoders ---
 int sdx55_probe_encode_empty_req(uint8_t *out, size_t cap, size_t *out_len,
                                  uint16_t txn, uint16_t msg_id);
+int sdx55_probe_encode_dms_set_op_mode(uint8_t *out, size_t cap, size_t *out_len,
+                                       uint16_t txn, uint8_t mode);
 int sdx55_probe_decode_dms_rev(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum);
 int sdx55_probe_decode_dms_op_mode(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum);
+int sdx55_probe_decode_dms_set_op_mode(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum);
 int sdx55_probe_decode_uim_card_status(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum);
 int sdx55_probe_decode_nas_serving_sys(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum);
 int sdx55_probe_decode_nas_signal(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum);

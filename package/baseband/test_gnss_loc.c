@@ -224,12 +224,54 @@ static void test_probe_redaction(void) {
     printf("PASS: test_probe_redaction\n");
 }
 
+static void test_loc_wait_reg_timeout_and_dms_set_op(void) {
+    /* WAIT_REG 3s timeout auto-fallback to REG_BASIC, 5s timeout resets to OFF. */
+    struct sdx55_loc_fsm fsm;
+    sdx55_loc_fsm_init(&fsm);
+    assert(sdx55_loc_fsm_set_svc_ready(&fsm, 1, 0u) == SDX55_LOC_ACT_NONE);
+    assert(sdx55_loc_fsm_acquire(&fsm, 1000u) == SDX55_LOC_ACT_SEND_REG_AFW);
+    assert(fsm.state == SDX55_LOC_STATE_WAIT_REG && fsm.afw_fallback == 0u);
+    assert(sdx55_loc_fsm_tick(&fsm, 1000u + SDX55_LOC_REG_AFW_TIMEOUT_MS - 1u) == SDX55_LOC_ACT_NONE);
+    assert(sdx55_loc_fsm_tick(&fsm, 1000u + SDX55_LOC_REG_AFW_TIMEOUT_MS) == SDX55_LOC_ACT_SEND_REG_BASIC);
+    assert(fsm.afw_fallback == 1u && fsm.state == SDX55_LOC_STATE_WAIT_REG);
+    assert(sdx55_loc_fsm_tick(&fsm, 4000u + SDX55_LOC_REG_BASIC_TIMEOUT_MS) == SDX55_LOC_ACT_NONE);
+    assert(fsm.state == SDX55_LOC_STATE_OFF);
+
+    /* Redacted telemetry contains rx=/last= and never coordinates. */
+    fsm.resp_cnt = 2u;
+    fsm.ind_cnt = 5u;
+    fsm.last_msg_id = SDX55_LOC_MSG_REG_EVENTS;
+    fsm.last_qmi_err = 94u;
+    char diag[192];
+    assert(sdx55_loc_format_diag(&fsm, diag, sizeof(diag)) > 0);
+    assert(strstr(diag, "rx=2/5 last=0x0021/94") != NULL);
+
+    /* DMS_SET_OPERATING_MODE(ONLINE=0) encode/decode. */
+    uint8_t req[32];
+    size_t rlen = 0u;
+    assert(sdx55_probe_encode_dms_set_op_mode(req, sizeof(req), &rlen, 11u, SDX55_DMS_OP_MODE_ONLINE) == SDX55_LOC_OK);
+    assert(rlen == 11u && req[3] == 0x2Eu && req[4] == 0x00u && req[10] == 0u);
+
+    uint8_t resp[32];
+    uint8_t res[4] = { 0u, 0u, 0u, 0u };
+    size_t off = put_tlv(resp, 7u, 0x02u, res, 4u);
+    size_t total = finish_sdu(resp, SDX55_QMI_TYPE_RESP, 11u, SDX55_DMS_MSG_SET_OP_MODE, off);
+    struct sdx55_probe_summary sum;
+    memset(&sum, 0, sizeof(sum));
+    assert(sdx55_probe_decode_dms_set_op_mode(resp, total, &sum) == SDX55_LOC_OK);
+    assert(sum.dms_set_op_resp == 1u && sum.dms_set_op_err == 0u);
+    assert(sdx55_probe_format_diag(&sum, diag, sizeof(diag)) > 0);
+    assert(strstr(diag, "set_op=1/0") != NULL);
+    printf("PASS: test_loc_wait_reg_timeout_and_dms_set_op\n");
+}
+
 int main(void) {
     test_loc_encoders();
     test_loc_position_and_redaction();
     test_loc_sv_info();
     test_loc_on_demand_fsm();
     test_probe_redaction();
-    printf("test_gnss_loc: ALL 5 SUITES PASSED\n");
+    test_loc_wait_reg_timeout_and_dms_set_op();
+    printf("test_gnss_loc: ALL 6 SUITES PASSED\n");
     return 0;
 }

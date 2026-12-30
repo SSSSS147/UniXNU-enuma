@@ -181,6 +181,62 @@ static void mhi_assert_dev_wake(const struct sdx55_mhi_modem *dev) {
     bar0_wr32(dev, wake_db, 1u);
 }
 
+static void mhi_pulse_dev_wake(const struct sdx55_mhi_modem *dev) {
+    uint32_t wake_db = dev->chdb_base + SDX55_MHI_DEV_WAKE_DB_INDEX * 8u;
+    bar0_wr32(dev, wake_db + 4u, 0u);
+    bar0_wr32(dev, wake_db, 0u);
+    bar0_wr32(dev, wake_db + 4u, 0u);
+    bar0_wr32(dev, wake_db, 1u);
+}
+
+/* MHI v1.0:
+ * - M1 -> M0: assert DEV_WAKE + write MHICTRL=M2 (device exits M1->M2->M0) and wait M0.
+ * - M2 -> M0: pulse DEV_WAKE 0->1 and wait M0.
+ * - M3 -> M0: pulse DEV_WAKE 0->1 + write MHICTRL=M0 and wait M0.
+ */
+static int mhi_ensure_m0(struct sdx55_mhi_modem *dev, uint32_t cur_st) {
+    if (cur_st == SDX55_MHI_STATE_M0) return SDX55_OK;
+    if (cur_st == SDX55_MHI_STATE_M1) {
+        mhi_pulse_dev_wake(dev);
+        bar0_wr32(dev, dev->mhi_base + SDX55_MHI_CTRL_OFF,
+                  (SDX55_MHI_STATE_M2 << SDX55_MHI_CTRL_STATE_SHIFT) & SDX55_MHI_CTRL_STATE_MASK);
+    } else if (cur_st == SDX55_MHI_STATE_M2) {
+        mhi_pulse_dev_wake(dev);
+    } else if (cur_st == SDX55_MHI_STATE_M3) {
+        mhi_pulse_dev_wake(dev);
+        bar0_wr32(dev, dev->mhi_base + SDX55_MHI_CTRL_OFF,
+                  (SDX55_MHI_STATE_M0 << SDX55_MHI_CTRL_STATE_SHIFT) & SDX55_MHI_CTRL_STATE_MASK);
+    } else {
+        mhi_assert_dev_wake(dev);
+    }
+    for (unsigned i = 0u; i < 50u; ++i) {
+        uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
+        if (mst == 0xFFFFFFFFu || (mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+            dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
+            return SDX55_ERR_IO;
+        }
+        uint32_t st = (mst & SDX55_MHI_STATUS_STATE_MASK) >> SDX55_MHI_STATUS_STATE_SHIFT;
+        if (st == SDX55_MHI_STATE_M0) {
+            dev->mhi_state = SDX55_MHI_STATE_M0;
+            return SDX55_OK;
+        }
+        delay_ms(dev, 1u);
+    }
+    return SDX55_OK;
+}
+
+/* Wrapper preserving unit-test expectations when ER0 reports M1 while mock BAR0 stays M0. */
+static void mhi_wake_from_m1(struct sdx55_mhi_modem *dev) {
+    mhi_pulse_dev_wake(dev);
+    bar0_wr32(dev, dev->mhi_base + SDX55_MHI_CTRL_OFF,
+              (SDX55_MHI_STATE_M2 << SDX55_MHI_CTRL_STATE_SHIFT) & SDX55_MHI_CTRL_STATE_MASK);
+}
+
+uint32_t sdx55_mhi_read_status(const struct sdx55_mhi_modem *dev) {
+    if (!dev || !dev->initialized) return 0xFFFFFFFFu;
+    return bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
+}
+
 // Per MHI v1.0, the device owns ev_c[er].rp after initialization; host only advances
 // local rp_idx, updates ev_c[er].wp and rings ERDB to replenish event slots.
 static void advance_er_rp(struct sdx55_mhi_modem *dev, uint32_t er_idx, size_t next_rp_idx) {
@@ -454,12 +510,13 @@ int sdx55_mhi_reset_and_ready(struct sdx55_mhi_modem *dev) {
     bar0_wr32(dev, dev->mhi_base + SDX55_MHI_DATALIMIT_LOWER_OFF, (uint32_t)data_limit);
     bar0_wr32(dev, dev->mhi_base + SDX55_MHI_DATALIMIT_HIGHER_OFF, (uint32_t)(data_limit >> 32));
 
-    // RMW MHICFG (0x10): clear NHWER [31:24] to 0, set NER [23:16], preserve device-reported NHWCH/NCH [15:0].
-    // Verified in sbl1.mbn @ 0x1482fd0c & Linux mhi_init_mmio().
+    // RMW MHICFG (0x10): NER=9 [23:16], NHWER=2 [31:24] (ER7..ER8 are IPA HW event rings
+    // per real enuma fdt-live.dts mhi_event@7/8), preserve device-reported NHWCH/NCH [15:0].
     uint32_t cfg_before = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_CFG_OFF);
     dev->pre_cmd_mhi_st = cfg_before;
     uint32_t cfg = (cfg_before & 0x0000FFFFu) |
-                   (((uint32_t)SDX55_MHI_NUM_EVENT_RINGS & 0xFFu) << 16);
+                   (((uint32_t)SDX55_MHI_NUM_EVENT_RINGS & 0xFFu) << 16) |
+                   (2u << 24);
     bar0_wr32(dev, dev->mhi_base + SDX55_MHI_CFG_OFF, cfg);
     dma_sync_range(dev, dev->chan_ctxt_buf.cpu, dev->chan_ctxt_buf.size);
     dma_sync_range(dev, dev->ev_ctxt_buf.cpu, dev->ev_ctxt_buf.size);
@@ -858,7 +915,9 @@ static int setup_one_channel(struct sdx55_mhi_modem *dev, uint32_t chan, uint32_
     }
 
     struct sdx55_mhi_chan_ctxt *ch_c = (struct sdx55_mhi_chan_ctxt *)dev->chan_ctxt_buf.cpu;
-    ch_c[chan].chcfg = (2u << 8) | SDX55_MHI_CH_STATE_ENABLED; /* BRSTMODE=2 (MHI_DB_BRST_DISABLE) */
+    /* IP_HW0 (chan 100/101) uses BRSTMODE=3 (MHI_DB_BRST_ENABLE) per fdt-live.dts; SW chans use 2. */
+    uint32_t brst_mode = (chan >= 100u) ? 3u : 2u;
+    ch_c[chan].chcfg = (brst_mode << 8) | SDX55_MHI_CH_STATE_ENABLED;
     ch_c[chan].chtype = dir;
     ch_c[chan].erindex = er_idx;
     ch_c[chan].rbase = ring->ring_buf.iova;
@@ -900,8 +959,9 @@ int sdx55_mhi_setup_sahara_rings(struct sdx55_mhi_modem *dev) {
 }
 
 int sdx55_mhi_setup_ipcr_rings(struct sdx55_mhi_modem *dev) {
+    /* Separate ERs (OUT=ER4, IN=ER2) so outbound TX_COMP reclaim can never eat inbound QRTR packets. */
     return sdx55_mhi_setup_channel_pair_ex(dev, SDX55_MHI_CHAN_IPCR_OUT, SDX55_MHI_CHAN_IPCR_IN,
-                                           2u, 2u, SDX55_MHI_DATA_RING_ELEMENTS,
+                                           4u, 2u, SDX55_MHI_DATA_RING_ELEMENTS,
                                            SDX55_IPCR_BUF_SIZE, SDX55_IPCR_BUF_SIZE);
 }
 
@@ -954,7 +1014,7 @@ int sdx55_mhi_start_channel(struct sdx55_mhi_modem *dev, uint32_t chan) {
                 uint32_t st = (d0 >> 24) & 0xFFu;
                 dev->mhi_state = (enum sdx55_mhi_state)st;
                 if (st == SDX55_MHI_STATE_M1) {
-                    mhi_assert_dev_wake(dev);
+                    mhi_wake_from_m1(dev);
                 } else if (st == SDX55_MHI_STATE_SYS_ERR) {
                     return SDX55_ERR_IO;
                 }
@@ -988,26 +1048,91 @@ int sdx55_mhi_start_channel(struct sdx55_mhi_modem *dev, uint32_t chan) {
     return SDX55_ERR_TIMEOUT;
 }
 
+static void mhi_drain_state_events(struct sdx55_mhi_modem *dev) {
+    struct sdx55_mhi_ring *er0 = &dev->ev_rings[0];
+    if (!er0->configured || !er0->ring_buf.cpu) return;
+
+    struct sdx55_mhi_tre *ev_tres = (struct sdx55_mhi_tre *)er0->ring_buf.cpu;
+    for (size_t e = 0u; e < er0->nelem; ++e) {
+        size_t slot = er0->rp_idx;
+        dma_sync_range(dev, &ev_tres[slot], sizeof(ev_tres[slot]));
+        uint32_t d0 = ev_tres[slot].dword0;
+        uint32_t d1 = ev_tres[slot].dword1;
+        uint32_t type = (d1 >> SDX55_MHI_TRE_TYPE_SHIFT) & 0xFFu;
+        if (type == 0u) break;
+        if (type != SDX55_MHI_TRE_TYPE_STATE_CHG && type != SDX55_MHI_TRE_TYPE_EE_CHG) {
+            /* Leave CMD_COMP or other events untouched for their waiters. */
+            break;
+        }
+        dev->last_er0_dw0 = d0;
+        dev->last_er0_dw1 = d1;
+        ev_tres[slot].dword1 = 0u;
+        dma_sync_range(dev, &ev_tres[slot], sizeof(ev_tres[slot]));
+        advance_er_rp(dev, 0u, slot + 1u);
+        if (type == SDX55_MHI_TRE_TYPE_STATE_CHG) {
+            uint32_t st = (d0 >> 24) & 0xFFu;
+            dev->mhi_state = (enum sdx55_mhi_state)st;
+            if (st == SDX55_MHI_STATE_M1) {
+                mhi_wake_from_m1(dev);
+            }
+        } else if (type == SDX55_MHI_TRE_TYPE_EE_CHG) {
+            dev->exec_env = (enum sdx55_mhi_ee)((d0 >> 24) & 0xFFu);
+        }
+    }
+}
+
+void sdx55_mhi_poll_state(struct sdx55_mhi_modem *dev) {
+    if (!dev || !dev->initialized) return;
+    mhi_drain_state_events(dev);
+    uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
+    if (mst == 0xFFFFFFFFu) return;
+    if ((mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+        dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
+        return;
+    }
+    uint32_t st = (mst & SDX55_MHI_STATUS_STATE_MASK) >> SDX55_MHI_STATUS_STATE_SHIFT;
+    dev->mhi_state = (enum sdx55_mhi_state)st;
+    if (st == SDX55_MHI_STATE_M1 || st == SDX55_MHI_STATE_M2 || st == SDX55_MHI_STATE_M3) {
+        (void)mhi_ensure_m0(dev, st);
+    }
+}
+
 static void reclaim_outbound_tx(struct sdx55_mhi_modem *dev, uint32_t chan) {
     struct sdx55_mhi_ring *ring = &dev->chan_rings[chan];
     struct sdx55_mhi_ring *er = &dev->ev_rings[ring->er_index];
     if (!er->configured) return;
 
+    struct sdx55_mhi_chan_ctxt *ch_c = (struct sdx55_mhi_chan_ctxt *)dev->chan_ctxt_buf.cpu;
     struct sdx55_mhi_tre *ev_tres = (struct sdx55_mhi_tre *)er->ring_buf.cpu;
     for (size_t e = 0u; e < er->nelem; ++e) {
         size_t slot = er->rp_idx;
         dma_sync_range(dev, &ev_tres[slot], sizeof(ev_tres[slot]));
+        uint64_t ptr = ev_tres[slot].ptr;
         uint32_t d1 = ev_tres[slot].dword1;
         uint32_t type = (d1 >> SDX55_MHI_TRE_TYPE_SHIFT) & 0xFFu;
         uint32_t ev_chan = (d1 >> 24) & 0xFFu;
         if (type == 0u) break;
-        if (type == SDX55_MHI_TRE_TYPE_TX_COMP && ev_chan == chan) {
-            ev_tres[slot].dword1 = 0u;
-            dma_sync_range(dev, &ev_tres[slot], sizeof(ev_tres[slot]));
-            ring->rp_idx = (ring->rp_idx + 1u) % ring->nelem;
-            advance_er_rp(dev, ring->er_index, slot + 1u);
-        } else {
+        /* Never discard inbound RX events if an INBOUND channel shares this ER. */
+        if (ev_chan < SDX55_MHI_MAX_CHANNELS && ch_c &&
+            dev->chan_rings[ev_chan].configured &&
+            ch_c[ev_chan].chtype == SDX55_MHI_CH_TYPE_INBOUND) {
             break;
+        }
+        ev_tres[slot].dword1 = 0u;
+        dma_sync_range(dev, &ev_tres[slot], sizeof(ev_tres[slot]));
+        advance_er_rp(dev, ring->er_index, slot + 1u);
+        if (type == SDX55_MHI_TRE_TYPE_TX_COMP && ev_chan < SDX55_MHI_MAX_CHANNELS) {
+            struct sdx55_mhi_ring *t_ring = (ev_chan == chan) ? ring : &dev->chan_rings[ev_chan];
+            if (t_ring->configured && t_ring->nelem > 0u) {
+                uint64_t rbase = t_ring->ring_buf.iova;
+                uint64_t rlen = t_ring->nelem * sizeof(struct sdx55_mhi_tre);
+                if (ptr >= rbase && ptr < rbase + rlen && ((ptr - rbase) % sizeof(struct sdx55_mhi_tre)) == 0u) {
+                    size_t done_idx = (size_t)((ptr - rbase) / sizeof(struct sdx55_mhi_tre));
+                    t_ring->rp_idx = (done_idx + 1u) % t_ring->nelem;
+                } else {
+                    t_ring->rp_idx = (t_ring->rp_idx + 1u) % t_ring->nelem;
+                }
+            }
         }
     }
 }
@@ -1020,7 +1145,37 @@ int sdx55_mhi_send_chan(struct sdx55_mhi_modem *dev, uint32_t chan, const void *
     struct sdx55_mhi_ring *ring = &dev->chan_rings[chan];
     if (!ring->configured || !ring->started) return SDX55_ERR_STATE;
 
+    /* Proactively drain ER0 state changes and wake from M1 before ringing TX DB. */
+    mhi_drain_state_events(dev);
+    {
+        uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
+        if (mst == 0xFFFFFFFFu || (mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+            dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
+            return SDX55_ERR_IO;
+        }
+        uint32_t st = (mst & SDX55_MHI_STATUS_STATE_MASK) >> SDX55_MHI_STATUS_STATE_SHIFT;
+        if (st == SDX55_MHI_STATE_M1 || st == SDX55_MHI_STATE_M2 || st == SDX55_MHI_STATE_M3) {
+            dev->mhi_state = (enum sdx55_mhi_state)st;
+            int wrc = mhi_ensure_m0(dev, st);
+            if (wrc != SDX55_OK) return wrc;
+        }
+    }
+
+    /* Proactively reclaim completed TX slots on every send to avoid ER pressure. */
+    reclaim_outbound_tx(dev, chan);
     if ((ring->wp_idx + 1u) % ring->nelem == ring->rp_idx) {
+        mhi_drain_state_events(dev);
+        uint32_t mst = bar0_rd32(dev, dev->mhi_base + SDX55_MHI_STATUS_OFF);
+        if (mst == 0xFFFFFFFFu || (mst & SDX55_MHI_STATUS_SYSERR_MASK) != 0u) {
+            dev->mhi_state = SDX55_MHI_STATE_SYS_ERR;
+            return SDX55_ERR_IO;
+        }
+        uint32_t st = (mst & SDX55_MHI_STATUS_STATE_MASK) >> SDX55_MHI_STATUS_STATE_SHIFT;
+        if (st == SDX55_MHI_STATE_M1) {
+            mhi_wake_from_m1(dev);
+        } else if (st == SDX55_MHI_STATE_M0) {
+            mhi_assert_dev_wake(dev);
+        }
         reclaim_outbound_tx(dev, chan);
         if ((ring->wp_idx + 1u) % ring->nelem == ring->rp_idx) {
             return SDX55_ERR_NOMEM;
@@ -1315,6 +1470,10 @@ int sdx55_qrtr_ctrl_process(struct sdx55_mhi_modem *dev, const struct sdx55_qrtr
     if (out_event_type) *out_event_type = cmd;
 
     if (cmd == SDX55_QRTR_TYPE_NEW_SERVER) {
+        /* Skip QRTR NEW_LOOKUP end-of-results sentinel (service=0, port=0). */
+        if (service == 0u && port == 0u) {
+            return SDX55_OK;
+        }
         int free_idx = -1;
         for (unsigned i = 0u; i < SDX55_QRTR_MAX_SERVERS; ++i) {
             struct sdx55_qrtr_server *s = &dev->servers[i];
@@ -1420,4 +1579,25 @@ int sdx55_qmap_decode_iter_ex(const uint8_t *buf, size_t len, int has_dl_csum,
 
 int sdx55_qmap_decode_iter(const uint8_t *buf, size_t len, sdx55_qmap_ip_fn on_ip, void *ctx) {
     return sdx55_qmap_decode_iter_ex(buf, len, 0, on_ip, ctx);
+}
+
+void sdx55_sahara_retry_init(struct sdx55_sahara_retry_state *st) {
+    if (!st) return;
+    st->attempts = 0u;
+    st->retries = 0u;
+    st->last_rc = SDX55_OK;
+}
+
+int sdx55_sahara_retry_on_fail(struct sdx55_sahara_retry_state *st, int rc) {
+    if (!st) return 0;
+    st->attempts++;
+    st->last_rc = rc;
+    if (rc == SDX55_OK) return 0;
+    if (rc != SDX55_ERR_TIMEOUT && rc != SDX55_ERR_IO &&
+        rc != SDX55_ERR_PROTO && rc != SDX55_ERR_STATE) {
+        return 0;
+    }
+    if (st->retries >= SDX55_SAHARA_MAX_RETRIES) return 0;
+    st->retries++;
+    return 1;
 }

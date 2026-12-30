@@ -579,7 +579,7 @@ static void test_mhi_sahara_qrtr_and_qmap(void) {
 
     // Verify MHICFG cleared NHWER to 0, preserved NHWCH/NCH, and wrote NER=9.
     uint32_t mhicfg = hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_CFG_OFF) / 4u];
-    assert((mhicfg & 0xFF000000u) == 0u);
+    assert((mhicfg >> 24) == 2u); /* NHWER = 2 (ER7..ER8 are IPA HW event rings) */
     assert((mhicfg & 0x0000FF00u) == 0x00001000u);
     assert(((mhicfg >> 16) & 0xFFu) == SDX55_MHI_NUM_EVENT_RINGS);
 
@@ -1380,6 +1380,107 @@ static void test_mhi_reenter_amss_preserves_m0(void) {
     free(hw);
 }
 
+static void test_sahara_retry_fsm(void) {
+    struct sdx55_sahara_retry_state st;
+    sdx55_sahara_retry_init(&st);
+    assert(st.attempts == 0u && st.retries == 0u);
+    assert(sdx55_sahara_retry_on_fail(&st, SDX55_ERR_TIMEOUT) == 1);
+    assert(st.attempts == 1u && st.retries == 1u);
+    assert(sdx55_sahara_retry_on_fail(&st, SDX55_ERR_IO) == 1);
+    assert(st.attempts == 2u && st.retries == 2u);
+    /* Retry cap reached (SDX55_SAHARA_MAX_RETRIES == 2). */
+    assert(sdx55_sahara_retry_on_fail(&st, SDX55_ERR_TIMEOUT) == 0);
+    assert(st.attempts == 3u && st.retries == 2u);
+    /* Fatal param/nomem errors do not retry. */
+    sdx55_sahara_retry_init(&st);
+    assert(sdx55_sahara_retry_on_fail(&st, SDX55_ERR_NOMEM) == 0);
+    assert(st.retries == 0u);
+}
+
+struct qmap_cap_ctx {
+    uint32_t count;
+    uint32_t last_mux;
+    uint32_t last_len;
+    uint32_t last_ver;
+};
+
+static int qmap_cap_cb(void *ctx, uint32_t mux, const uint8_t *ip, uint32_t len, uint32_t ver) {
+    struct qmap_cap_ctx *c = (struct qmap_cap_ctx *)ctx;
+    assert(ip != NULL && len > 0u);
+    c->count++;
+    c->last_mux = mux;
+    c->last_len = len;
+    c->last_ver = ver;
+    return SDX55_OK;
+}
+
+static void test_qmap_and_ip_hw0_backpressure(void) {
+    uint8_t ip4[21];
+    memset(ip4, 0, sizeof(ip4));
+    ip4[0] = 0x45u;
+    uint8_t qbuf[64];
+    size_t qlen = 0u;
+    assert(sdx55_qmap_encode(qbuf, sizeof(qbuf), &qlen, 3u, ip4, sizeof(ip4)) == SDX55_OK);
+    assert(qlen == SDX55_QMAP_HDR_SIZE + 24u); /* padded to 4B */
+    struct qmap_cap_ctx cap = {0};
+    assert(sdx55_qmap_decode_iter(qbuf, qlen, qmap_cap_cb, &cap) == 1);
+    assert(cap.count == 1u && cap.last_mux == 3u && cap.last_len == 21u && cap.last_ver == 4u);
+
+    /* Reject bad IP version, zero length, oversize, and truncated decode. */
+    uint8_t bad_ip[20] = {0};
+    assert(sdx55_qmap_encode(qbuf, sizeof(qbuf), &qlen, 1u, bad_ip, sizeof(bad_ip)) == SDX55_ERR_PROTO);
+    assert(sdx55_qmap_encode(qbuf, sizeof(qbuf), &qlen, 1u, ip4, 0u) == SDX55_ERR_PARAM);
+    assert(sdx55_qmap_encode(qbuf, sizeof(qbuf), &qlen, 1u, ip4, SDX55_QMAP_MAX_PKT_SIZE + 1u) == SDX55_ERR_PARAM);
+    assert(sdx55_qmap_decode_iter(qbuf, qlen - 2u, qmap_cap_cb, &cap) == SDX55_ERR_PROTO);
+
+    /* IP_HW0 ring-full backpressure. */
+    struct mock_bhi_phase2b_hw *hw = (struct mock_bhi_phase2b_hw *)calloc(1, sizeof(*hw));
+    assert(hw != NULL);
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_VER_OFF) / 4u] = 0x01000000u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_BHI_OFFSET_REG) / 4u] = 0x0200u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_CHDBOFF_OFF) / 4u] = 0x0300u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_ERDBOFF_OFF) / 4u] = 0x0700u;
+    hw->bar0[(SDX55_DEFAULT_MHI_BASE + SDX55_MHI_STATUS_OFF) / 4u] =
+        (SDX55_MHI_STATE_READY << SDX55_MHI_STATUS_STATE_SHIFT) | SDX55_MHI_STATUS_READY_MASK;
+    hw->bar0[(0x0200u + SDX55_BHI_EXECENV_OFF) / 4u] = SDX55_MHI_EE_AMSS;
+    struct sdx55_mhi_modem dev;
+    hw->dev = &dev;
+    struct sdx55_bus_ops ops = {
+        hw, p2b_bar0_rd32, p2b_bar0_wr32, mock_dma_alloc, mock_dma_free, mock_delay_ms, p2b_dma_sync,
+    };
+    assert(sdx55_mhi_init(&dev, &ops, SDX55_DEFAULT_MHI_BASE) == SDX55_OK);
+    assert(sdx55_mhi_power_up(&dev) == SDX55_OK);
+    assert(sdx55_mhi_setup_ip_hw0_rings(&dev) == SDX55_OK);
+    dev.chan_rings[SDX55_MHI_CHAN_IP_HW0_OUT].started = 1;
+    int full_hit = 0;
+    for (size_t i = 0; i < SDX55_MHI_DATA_RING_ELEMENTS + 2u; ++i) {
+        if (sdx55_mhi_send_chan(&dev, SDX55_MHI_CHAN_IP_HW0_OUT, qbuf, qlen) != SDX55_OK) {
+            full_hit = 1;
+            break;
+        }
+    }
+    assert(full_hit == 1);
+
+    /* When TX ring is full, ER0 M1 state change must be drained (triggering DEV_WAKE)
+       without consuming a subsequent CMD_COMP event. */
+    struct sdx55_mhi_ring *er0 = &dev.ev_rings[0];
+    struct sdx55_mhi_tre *ev0 = (struct sdx55_mhi_tre *)er0->ring_buf.cpu;
+    size_t s0 = er0->rp_idx;
+    size_t s1 = (s0 + 1u) % er0->nelem;
+    ev0[s0].dword0 = ((uint32_t)SDX55_MHI_STATE_M1 << 24);
+    ev0[s0].dword1 = (SDX55_MHI_TRE_TYPE_STATE_CHG << SDX55_MHI_TRE_TYPE_SHIFT);
+    ev0[s1].dword0 = (SDX55_MHI_EV_CC_SUCCESS << 24);
+    ev0[s1].dword1 = (SDX55_MHI_TRE_TYPE_CMD_COMP << SDX55_MHI_TRE_TYPE_SHIFT);
+    uint32_t wake_db = dev.chdb_base + SDX55_MHI_DEV_WAKE_DB_INDEX * 8u;
+    hw->bar0[wake_db / 4u] = 0u;
+    assert(sdx55_mhi_send_chan(&dev, SDX55_MHI_CHAN_IP_HW0_OUT, qbuf, qlen) == SDX55_ERR_NOMEM);
+    assert(dev.mhi_state == SDX55_MHI_STATE_M1);
+    assert(hw->bar0[wake_db / 4u] == 1u);
+    assert(((ev0[s1].dword1 >> SDX55_MHI_TRE_TYPE_SHIFT) & 0xFFu) == SDX55_MHI_TRE_TYPE_CMD_COMP);
+    sdx55_mhi_deinit(&dev);
+    free(hw);
+}
+
 int main(void) {
     test_smmu_and_pcie2_bringup();
     test_smmu_uefi_cb7_reuse();
@@ -1392,6 +1493,8 @@ int main(void) {
     test_mhi_reenter_amss_preserves_m0();
     test_qrtr_confirm_rx_and_resume_tx();
     test_mhi_pbl_deadbeef_sanitization();
-    printf("test_baseband: all 8 test suites passed\n");
+    test_sahara_retry_fsm();
+    test_qmap_and_ip_hw0_backpressure();
+    printf("test_baseband: all 13 test suites passed\n");
     return 0;
 }

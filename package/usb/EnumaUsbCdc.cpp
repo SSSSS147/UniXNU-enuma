@@ -146,6 +146,8 @@ extern "C" volatile uint32_t enuma_baseband_diag[8] __attribute__((weak_import))
 extern "C" volatile uint32_t enuma_baseband_bhi_diag[8] __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_baseband_mhi_diag[8] __attribute__((weak_import));
 extern "C" int enuma_baseband_get_probe_line(char *out, size_t cap) __attribute__((weak_import));
+extern "C" int enuma_baseband_get_data_line(char *out, size_t cap) __attribute__((weak_import));
+extern "C" int enuma_baseband_set_online(void) __attribute__((weak_import));
 extern "C" int enuma_gnss_get_diag_line(char *out, size_t cap) __attribute__((weak_import));
 extern "C" int enuma_gnss_self_test(int acquire) __attribute__((weak_import));
 extern "C" void enuma_aks_get_diag(uint32_t out[6]) __attribute__((weak_import));
@@ -3132,8 +3134,17 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
             tx_enqueue_str(c, "AKS unavail\r\n");
         }
         tx_enqueue_str(c, "=== END AKS ===\r\n");
-    } else if (strcmp(cmd, "bb") == 0) {
+    } else if (strcmp(cmd, "bb") == 0 || strcmp(cmd, "bb online") == 0) {
         char line[192];
+        if (strcmp(cmd, "bb online") == 0) {
+            if (&enuma_baseband_set_online) {
+                int rc = enuma_baseband_set_online();
+                snprintf(line, sizeof(line), "BB_CMD online rc=%d\r\n", rc);
+                tx_enqueue_str(c, line);
+            } else {
+                tx_enqueue_str(c, "BB_CMD online unavail\r\n");
+            }
+        }
         if (&enuma_baseband_diag) {
             snprintf(line, sizeof(line),
                      "BB st=%u rc=%d vid=0x%08x bar0=0x%x mhi=0x%08x ee=%u mst=%u rdy=%u\r\n",
@@ -3160,6 +3171,10 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                          (enuma_baseband_mhi_diag[7] >> 16) & 0xFFFFu,
                          enuma_baseband_mhi_diag[7] & 0xFFFFu);
                 tx_enqueue_str(c, line);
+            }
+            if (&enuma_baseband_get_data_line && enuma_baseband_get_data_line(line, sizeof(line)) > 0) {
+                tx_enqueue_str(c, line);
+                tx_enqueue_str(c, "\r\n");
             }
             if (&enuma_baseband_get_probe_line && enuma_baseband_get_probe_line(line, sizeof(line)) > 0) {
                 tx_enqueue_str(c, line);

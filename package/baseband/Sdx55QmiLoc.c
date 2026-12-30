@@ -24,6 +24,15 @@ static size_t append_u32(char *dst, size_t off, size_t cap, uint32_t v)
     return off;
 }
 
+static size_t append_hex16(char *dst, size_t off, size_t cap, uint16_t v)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    for (int shift = 12; shift >= 0 && off + 1u < cap; shift -= 4) {
+        dst[off++] = k_hex[(v >> (unsigned)shift) & 0xFu];
+    }
+    return off;
+}
+
 static size_t append_i32(char *dst, size_t off, size_t cap, int32_t v)
 {
     if (v < 0) {
@@ -388,6 +397,7 @@ static enum sdx55_loc_action fsm_begin_start(struct sdx55_loc_fsm *fsm, uint64_t
         return SDX55_LOC_ACT_NONE;
     }
     fsm->start_time_ms = now_ms;
+    fsm->reg_sent_ms = now_ms;
     fsm->last_heartbeat_ms = now_ms;
     fsm->state = SDX55_LOC_STATE_WAIT_REG;
     return fsm->afw_fallback ? SDX55_LOC_ACT_SEND_REG_BASIC : SDX55_LOC_ACT_SEND_REG_AFW;
@@ -455,6 +465,18 @@ enum sdx55_loc_action sdx55_loc_fsm_set_svc_ready(struct sdx55_loc_fsm *fsm, int
 enum sdx55_loc_action sdx55_loc_fsm_tick(struct sdx55_loc_fsm *fsm, uint64_t now_ms)
 {
     if (!fsm || fsm->lease_count == 0u) return SDX55_LOC_ACT_NONE;
+    if (fsm->state == SDX55_LOC_STATE_WAIT_REG && now_ms >= fsm->reg_sent_ms) {
+        uint64_t wait_ms = now_ms - fsm->reg_sent_ms;
+        if (!fsm->afw_fallback && wait_ms >= SDX55_LOC_REG_AFW_TIMEOUT_MS) {
+            fsm->afw_fallback = 1u;
+            fsm->reg_sent_ms = now_ms;
+            return SDX55_LOC_ACT_SEND_REG_BASIC;
+        }
+        if (fsm->afw_fallback && wait_ms >= SDX55_LOC_REG_BASIC_TIMEOUT_MS) {
+            fsm->state = SDX55_LOC_STATE_OFF;
+            return SDX55_LOC_ACT_NONE;
+        }
+    }
     if (now_ms >= fsm->last_heartbeat_ms &&
         (now_ms - fsm->last_heartbeat_ms) >= SDX55_LOC_LEASE_TTL_MS) {
         fsm->lease_count = 0u;
@@ -469,11 +491,11 @@ enum sdx55_loc_action sdx55_loc_fsm_tick(struct sdx55_loc_fsm *fsm, uint64_t now
 
 enum sdx55_loc_action sdx55_loc_fsm_on_reg_resp(struct sdx55_loc_fsm *fsm, uint16_t qmi_err, uint64_t now_ms)
 {
-    (void)now_ms;
     if (!fsm || fsm->state != SDX55_LOC_STATE_WAIT_REG) return SDX55_LOC_ACT_NONE;
     if (qmi_err != 0u) {
         if (!fsm->afw_fallback) {
             fsm->afw_fallback = 1u;
+            fsm->reg_sent_ms = now_ms;
             return SDX55_LOC_ACT_SEND_REG_BASIC;
         }
         fsm->state = SDX55_LOC_STATE_OFF;
@@ -531,6 +553,11 @@ int sdx55_loc_format_diag(const struct sdx55_loc_fsm *fsm, char *out, size_t cap
     off = append_cstr(out, off, cap, "m ttff="); off = append_u32(out, off, cap, fsm->ttff_ms);
     off = append_cstr(out, off, cap, "ms run="); off = append_u32(out, off, cap, fsm->start_count);
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, fsm->stop_count);
+    off = append_cstr(out, off, cap, " tx="); off = append_u32(out, off, cap, fsm->tx_cnt);
+    off = append_cstr(out, off, cap, " rx="); off = append_u32(out, off, cap, fsm->resp_cnt);
+    off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, fsm->ind_cnt);
+    off = append_cstr(out, off, cap, " last=0x"); off = append_hex16(out, off, cap, fsm->last_msg_id);
+    off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)fsm->last_qmi_err);
     out[off] = '\0';
     return (off + 1u < cap) ? (int)off : SDX55_LOC_ERR_TRUNC;
 }
@@ -542,6 +569,29 @@ int sdx55_probe_encode_empty_req(uint8_t *out, size_t cap, size_t *out_len,
 {
     if (!out || cap < 7u) return SDX55_LOC_ERR_PARAM;
     return finalize_qmi(out, 7u, SDX55_QMI_TYPE_REQ, txn, msg_id, out_len);
+}
+
+int sdx55_probe_encode_dms_set_op_mode(uint8_t *out, size_t cap, size_t *out_len,
+                                       uint16_t txn, uint8_t mode)
+{
+    if (!out || cap < 7u) return SDX55_LOC_ERR_PARAM;
+    size_t off = append_tlv(out, 7u, cap, 0x01u, &mode, 1u);
+    if (off == 0u) return SDX55_LOC_ERR_TRUNC;
+    return finalize_qmi(out, off, SDX55_QMI_TYPE_REQ, txn, SDX55_DMS_MSG_SET_OP_MODE, out_len);
+}
+
+int sdx55_probe_decode_dms_set_op_mode(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum)
+{
+    if (!sum) return SDX55_LOC_ERR_PARAM;
+    uint16_t msg_id = 0u;
+    size_t end = 0u;
+    int rc = parse_qmi_sdu_bounds(sdu, len, &msg_id, &end);
+    if (rc != SDX55_LOC_OK || msg_id != SDX55_DMS_MSG_SET_OP_MODE) return SDX55_LOC_ERR_PARAM;
+    uint16_t err = 0u;
+    if (sdx55_loc_parse_result_tlv(sdu, len, &err) != SDX55_LOC_OK) return SDX55_LOC_ERR_TRUNC;
+    sum->dms_set_op_resp = 1u;
+    sum->dms_set_op_err = err;
+    return SDX55_LOC_OK;
 }
 
 int sdx55_probe_decode_dms_rev(const uint8_t *sdu, size_t len, struct sdx55_probe_summary *sum)
@@ -668,6 +718,8 @@ int sdx55_probe_format_diag(const struct sdx55_probe_summary *sum, char *out, si
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, sum->dms_rev_len);
     off = append_cstr(out, off, cap, " op="); off = append_u32(out, off, cap, sum->dms_op_mode_valid);
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->dms_op_mode);
+    off = append_cstr(out, off, cap, " set_op="); off = append_u32(out, off, cap, sum->dms_set_op_resp);
+    off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->dms_set_op_err);
     off = append_cstr(out, off, cap, " sim="); off = append_u32(out, off, cap, sum->uim_status_valid);
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->uim_card_present);
     off = append_cstr(out, off, cap, "/"); off = append_u32(out, off, cap, (uint32_t)sum->uim_num_cards);
