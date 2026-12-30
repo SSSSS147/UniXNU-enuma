@@ -138,9 +138,15 @@ int sdx55_rmtfs_attach_part(struct sdx55_rmtfs *rmtfs, enum sdx55_rmtfs_part_id 
         return -1;
     }
     if (seed_size > ram_size) return -1;
-    memset(ram_buf, 0, ram_size);
-    if (seed_data && seed_size > 0u) {
-        memcpy(ram_buf, seed_data, seed_size);
+    if (seed_data == ram_buf) {
+        if (seed_size < ram_size) {
+            memset(ram_buf + seed_size, 0, ram_size - seed_size);
+        }
+    } else {
+        memset(ram_buf, 0, ram_size);
+        if (seed_data && seed_size > 0u) {
+            memcpy(ram_buf, seed_data, seed_size);
+        }
     }
     struct sdx55_rmtfs_part *p = &rmtfs->parts[id];
     p->ram_buf = ram_buf;
@@ -180,6 +186,7 @@ int sdx55_rmtfs_handle_qmi(struct sdx55_rmtfs *rmtfs, const uint8_t *req, size_t
             if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_FAILURE, SDX55_QMI_ERR_INVALID_ID) != 0) return -1;
             return finalize_qmi_resp(resp_out, resp_cap, txn_id, msg_id, pos, resp_len);
         }
+        rmtfs->open_cnt++;
         rmtfs->parts[pid].open = 1;
         uint8_t cid_le[4];
         wr_le32(cid_le, rmtfs->parts[pid].caller_id);
@@ -221,6 +228,7 @@ int sdx55_rmtfs_handle_qmi(struct sdx55_rmtfs *rmtfs, const uint8_t *req, size_t
             if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_FAILURE, SDX55_QMI_ERR_INTERNAL) != 0) return -1;
             return finalize_qmi_resp(resp_out, resp_cap, txn_id, msg_id, pos, resp_len);
         }
+        rmtfs->alloc_cnt++;
         uint8_t addr_le[8];
         wr_le64(addr_le, rmtfs->shared_iova);
         if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_SUCCESS, SDX55_QMI_ERR_NONE) != 0 ||
@@ -251,6 +259,7 @@ int sdx55_rmtfs_handle_qmi(struct sdx55_rmtfs *rmtfs, const uint8_t *req, size_t
         }
         if (direction == SDX55_RMTFS_DIR_WRITE && p->read_only) {
             p->denied_writes++;
+            rmtfs->last_err = SDX55_QMI_ERR_ACCESS_DENIED;
             if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_FAILURE, SDX55_QMI_ERR_ACCESS_DENIED) != 0) return -1;
             return finalize_qmi_resp(resp_out, resp_cap, txn_id, msg_id, pos, resp_len);
         }
@@ -291,6 +300,8 @@ int sdx55_rmtfs_handle_qmi(struct sdx55_rmtfs *rmtfs, const uint8_t *req, size_t
                 p->write_sectors += nsec;
             }
         }
+        if (direction == SDX55_RMTFS_DIR_READ) rmtfs->rw_read_cnt++;
+        else rmtfs->rw_write_cnt++;
         if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_SUCCESS, SDX55_QMI_ERR_NONE) != 0) return -1;
         return finalize_qmi_resp(resp_out, resp_cap, txn_id, msg_id, pos, resp_len);
     }
@@ -303,6 +314,7 @@ int sdx55_rmtfs_handle_qmi(struct sdx55_rmtfs *rmtfs, const uint8_t *req, size_t
             if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_FAILURE, SDX55_QMI_ERR_INVALID_ID) != 0) return -1;
             return finalize_qmi_resp(resp_out, resp_cap, txn_id, msg_id, pos, resp_len);
         }
+        rmtfs->dev_err_cnt++;
         uint8_t status_ok = 0u;
         if (append_result_tlv(resp_out, resp_cap, &pos, SDX55_QMI_RESULT_SUCCESS, SDX55_QMI_ERR_NONE) != 0 ||
             append_tlv(resp_out, resp_cap, &pos, 0x10u, &status_ok, 1u) != 0) {

@@ -66,6 +66,12 @@ struct sdx55_rmtfs {
     size_t shared_size;
     uint32_t req_count;
     uint32_t sync_count;
+    uint32_t open_cnt;
+    uint32_t alloc_cnt;
+    uint32_t rw_read_cnt;
+    uint32_t rw_write_cnt;
+    uint32_t dev_err_cnt;
+    uint32_t last_err;
 };
 
 // Initialize RMTFS state with a shared DMA/RAM transfer buffer (no UFS access).

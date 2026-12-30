@@ -893,6 +893,16 @@ static void test_rmtfs_ram_backed_and_fsg_readonly(void) {
     req_len = build_qmi_req(req, 10u, SDX55_RMTFS_MSG_CLOSE, tlvs, (uint16_t)tp);
     assert(sdx55_rmtfs_handle_qmi(&rmtfs, req, req_len, resp, sizeof(resp), &resp_len) == 0);
     assert(rd_le16_test(resp + 10u) == SDX55_QMI_RESULT_SUCCESS && rmtfs.parts[SDX55_RMTFS_PART_FS1].open == 0);
+    assert(rmtfs.open_cnt == 2u && rmtfs.alloc_cnt == 1u &&
+           rmtfs.rw_read_cnt == 1u && rmtfs.rw_write_cnt == 1u &&
+           rmtfs.dev_err_cnt == 1u && rmtfs.last_err == SDX55_QMI_ERR_ACCESS_DENIED);
+
+    // 9. In-place seed (seed_data == ram_buf) must preserve seeded bytes and zero only tail.
+    uint8_t inplace[1024];
+    memset(inplace, 0x3Cu, 512u);
+    memset(inplace + 512u, 0xEEu, 512u);
+    assert(sdx55_rmtfs_attach_part(&rmtfs, SDX55_RMTFS_PART_FS2, inplace, sizeof(inplace), inplace, 512u, 0) == 0);
+    assert(inplace[0] == 0x3Cu && inplace[511] == 0x3Cu && inplace[512] == 0x00u && inplace[1023] == 0x00u);
 }
 
 // --- Phase 2B Tests: BHI status/sync/EE poll, Chunked Sahara READ_DATA_64, SBL->AMSS re-entry, QRTR confirm_rx->RESUME_TX ---

@@ -100,6 +100,8 @@ static uint8_t g_bb_rx_buf[4096] = {};
 static uint8_t g_bb_tx_buf[4096] = {};
 static uint8_t g_rmtfs_resp_buf[1024] = {};
 static IOLock *g_ip_hw0_tx_lock = nullptr;
+static IOLock *g_mhi_lock = nullptr; /* Lock order: g_ip_hw0_tx_lock (outer) -> g_mhi_lock (inner) */
+static uint32_t g_rmtfs_seed_bytes[SDX55_RMTFS_PART_COUNT] = {};
 static uint8_t g_ip_hw0_tx_buf[4096] = {};
 static uint8_t g_ip_hw0_rx_buf[SDX55_QMAP_MAX_PKT_SIZE] = {};
 static volatile uint32_t g_ip_hw0_ready = 0u;
@@ -736,14 +738,41 @@ struct BbSaharaVfsCtx {
     uint64_t file_size;
     bool open;
     bool use_fat;
+    bool use_ufs_efs;
     uint32_t fat_lun;
+    uint32_t ufs_lun;
+    uint64_t ufs_first;
+    uint64_t ufs_blocks;
     J716fFat16Vol fat_vol;
     J716fFat16File fat_file;
 };
 
+/* Per-EFS Sahara read telemetry: [0]=id16(efs1), [1]=id17(efs2), [2]=id20(efs3). Zero EFS content logged! */
+static uint32_t g_sahara_efs_src[3] = {};     /* 0=unseen, 1=UFS mdm1m9kefs*, 2=VFS/FAT fallback */
+static uint32_t g_sahara_efs_reqs[3] = {};
+static uint64_t g_sahara_efs_max_end[3] = {};
+static uint64_t g_sahara_efs_bytes[3] = {};
+static uint8_t g_sahara_efs_blk[4096] = {};
+
+static int bb_sahara_efs_index(uint32_t image_id)
+{
+    if (image_id == 16u) return 0;
+    if (image_id == 17u) return 1;
+    if (image_id == 20u) return 2;
+    return -1;
+}
+
+static const char *bb_sahara_efs_part_name(uint32_t image_id)
+{
+    if (image_id == 16u) return "mdm1m9kefs1";
+    if (image_id == 17u) return "mdm1m9kefs2";
+    if (image_id == 20u) return "mdm1m9kefs3";
+    return nullptr;
+}
+
 static void bb_sahara_vfs_close(BbSaharaVfsCtx *vctx)
 {
-    if (vctx && vctx->open && !vctx->use_fat && vctx->vp != NULLVP) {
+    if (vctx && vctx->open && !vctx->use_fat && !vctx->use_ufs_efs && vctx->vp != NULLVP) {
         (void)vnode_put(vctx->vp);
     }
     if (vctx) {
@@ -752,6 +781,10 @@ static void bb_sahara_vfs_close(BbSaharaVfsCtx *vctx)
         vctx->file_size = 0u;
         vctx->open = false;
         vctx->use_fat = false;
+        vctx->use_ufs_efs = false;
+        vctx->ufs_lun = 0u;
+        vctx->ufs_first = 0ULL;
+        vctx->ufs_blocks = 0ULL;
     }
 }
 
@@ -760,50 +793,76 @@ static int bb_sahara_vfs_read(void *ctx, uint32_t image_id, uint64_t offset, voi
     auto *vctx = static_cast<BbSaharaVfsCtx *>(ctx);
     if (!vctx || !buf || len == 0u) return SDX55_ERR_PARAM;
 
+    const int efs_idx = bb_sahara_efs_index(image_id);
     if (!vctx->open || vctx->image_id != image_id) {
         bb_sahara_vfs_close(vctx);
         enuma_baseband_bhi_diag[7] = image_id;
-        const char *name = bb_sahara_image_name(image_id);
-        if (!name) {
-            IOLog("enuma bb: sahara unmapped image_id=%u\n", image_id);
-            return SDX55_ERR_IO;
-        }
-        char vfs_path[96];
-        snprintf(vfs_path, sizeof(vfs_path), "/private/var/ngpu/firmware/sdx55m/%s", name);
-        vfs_context_t vfs = vfs_context_current();
-        vnode_t vp = NULLVP;
-        if (vfs && vnode_lookup(vfs_path, 0, &vp, vfs) == 0 && vp != NULLVP && vnode_vtype(vp) == VREG) {
-            struct vnode_attr va;
-            VATTR_INIT(&va);
-            VATTR_WANTED(&va, va_data_size);
-            if (vnode_getattr(vp, &va, vfs) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
-                vctx->vp = vp;
+        /* Round 3 fix: intercept Sahara EFS IDs 16/17/20 and serve real mdm1m9kefs1/2/3 strictly read-only. */
+        if (efs_idx >= 0) {
+            const char *part_name = bb_sahara_efs_part_name(image_id);
+            uint32_t lun = 0u;
+            uint64_t first = 0ULL, blocks = 0ULL;
+            if (part_name && &native_ufs_part_find && &native_ufs_part_read &&
+                native_ufs_part_find(part_name, &lun, &first, &blocks) != 0 &&
+                blocks > 0ULL && blocks <= (8ULL * 1024ULL * 1024ULL / 4096ULL)) {
                 vctx->image_id = image_id;
-                vctx->file_size = va.va_data_size;
+                vctx->ufs_lun = lun;
+                vctx->ufs_first = first;
+                vctx->ufs_blocks = blocks;
+                vctx->file_size = blocks * 4096ULL;
+                vctx->use_ufs_efs = true;
                 vctx->open = true;
-                vctx->use_fat = false;
-            } else {
-                (void)vnode_put(vp);
+                __atomic_store_n(&g_sahara_efs_src[efs_idx], 1u, __ATOMIC_RELEASE);
+                IOLog("enuma bb: sahara id=%u bound RO UFS %s (%llu B, zero UFS writes)\n",
+                      image_id, part_name, static_cast<unsigned long long>(vctx->file_size));
             }
-        } else if (vp != NULLVP) {
-            (void)vnode_put(vp);
         }
         if (!vctx->open) {
-            if (bb_mount_modem_fat16(&vctx->fat_vol, &vctx->fat_lun)) {
-                char fpath[96];
-                snprintf(fpath, sizeof(fpath), "/image/sdx55m/%s", name);
-                if (j716f_fat16_find(&vctx->fat_vol, fpath, &vctx->fat_file) != J716F_FAT_OK) {
-                    snprintf(fpath, sizeof(fpath), "/image/%s", name);
-                    if (j716f_fat16_find(&vctx->fat_vol, fpath, &vctx->fat_file) != J716F_FAT_OK) {
-                        return SDX55_ERR_IO;
-                    }
-                }
-                vctx->image_id = image_id;
-                vctx->file_size = vctx->fat_file.size;
-                vctx->open = true;
-                vctx->use_fat = true;
-            } else {
+            const char *name = bb_sahara_image_name(image_id);
+            if (!name) {
+                IOLog("enuma bb: sahara unmapped image_id=%u\n", image_id);
                 return SDX55_ERR_IO;
+            }
+            if (efs_idx >= 0) {
+                __atomic_store_n(&g_sahara_efs_src[efs_idx], 2u, __ATOMIC_RELEASE);
+            }
+            char vfs_path[96];
+            snprintf(vfs_path, sizeof(vfs_path), "/private/var/ngpu/firmware/sdx55m/%s", name);
+            vfs_context_t vfs = vfs_context_current();
+            vnode_t vp = NULLVP;
+            if (vfs && vnode_lookup(vfs_path, 0, &vp, vfs) == 0 && vp != NULLVP && vnode_vtype(vp) == VREG) {
+                struct vnode_attr va;
+                VATTR_INIT(&va);
+                VATTR_WANTED(&va, va_data_size);
+                if (vnode_getattr(vp, &va, vfs) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
+                    vctx->vp = vp;
+                    vctx->image_id = image_id;
+                    vctx->file_size = va.va_data_size;
+                    vctx->open = true;
+                    vctx->use_fat = false;
+                } else {
+                    (void)vnode_put(vp);
+                }
+            } else if (vp != NULLVP) {
+                (void)vnode_put(vp);
+            }
+            if (!vctx->open) {
+                if (bb_mount_modem_fat16(&vctx->fat_vol, &vctx->fat_lun)) {
+                    char fpath[96];
+                    snprintf(fpath, sizeof(fpath), "/image/sdx55m/%s", name);
+                    if (j716f_fat16_find(&vctx->fat_vol, fpath, &vctx->fat_file) != J716F_FAT_OK) {
+                        snprintf(fpath, sizeof(fpath), "/image/%s", name);
+                        if (j716f_fat16_find(&vctx->fat_vol, fpath, &vctx->fat_file) != J716F_FAT_OK) {
+                            return SDX55_ERR_IO;
+                        }
+                    }
+                    vctx->image_id = image_id;
+                    vctx->file_size = vctx->fat_file.size;
+                    vctx->open = true;
+                    vctx->use_fat = true;
+                } else {
+                    return SDX55_ERR_IO;
+                }
             }
         }
     }
@@ -812,10 +871,46 @@ static int bb_sahara_vfs_read(void *ctx, uint32_t image_id, uint64_t offset, voi
         return SDX55_ERR_PROTO;
     }
 
+    if (vctx->use_ufs_efs) {
+        uint8_t *dst = static_cast<uint8_t *>(buf);
+        size_t done = 0u;
+        while (done < len) {
+            const uint64_t cur = offset + done;
+            const uint64_t lba_rel = cur / 4096ULL;
+            const size_t blk_off = static_cast<size_t>(cur % 4096ULL);
+            const size_t rem = len - done;
+            const size_t take = (rem < (4096u - blk_off)) ? rem : (4096u - blk_off);
+            if (lba_rel >= vctx->ufs_blocks) return SDX55_ERR_PROTO;
+            if (!native_ufs_part_read(vctx->ufs_lun, vctx->ufs_first + lba_rel, 1u, g_sahara_efs_blk)) {
+                return SDX55_ERR_IO;
+            }
+            memcpy(dst + done, g_sahara_efs_blk + blk_off, take);
+            done += take;
+        }
+        if (efs_idx >= 0) {
+            const uint64_t end = offset + len;
+            __atomic_fetch_add(&g_sahara_efs_reqs[efs_idx], 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_sahara_efs_bytes[efs_idx], static_cast<uint64_t>(len), __ATOMIC_RELAXED);
+            uint64_t prev = __atomic_load_n(&g_sahara_efs_max_end[efs_idx], __ATOMIC_RELAXED);
+            while (end > prev && !__atomic_compare_exchange_n(&g_sahara_efs_max_end[efs_idx], &prev, end,
+                                                              false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        }
+        return SDX55_OK;
+    }
+
     if (vctx->use_fat) {
-        return (j716f_fat16_read(&vctx->fat_vol, &vctx->fat_file, static_cast<uint32_t>(offset),
-                                 static_cast<uint8_t *>(buf), static_cast<uint32_t>(len)) == J716F_FAT_OK)
-                   ? SDX55_OK : SDX55_ERR_IO;
+        int frc = (j716f_fat16_read(&vctx->fat_vol, &vctx->fat_file, static_cast<uint32_t>(offset),
+                                    static_cast<uint8_t *>(buf), static_cast<uint32_t>(len)) == J716F_FAT_OK)
+                      ? SDX55_OK : SDX55_ERR_IO;
+        if (frc == SDX55_OK && efs_idx >= 0) {
+            const uint64_t end = offset + len;
+            __atomic_fetch_add(&g_sahara_efs_reqs[efs_idx], 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_sahara_efs_bytes[efs_idx], static_cast<uint64_t>(len), __ATOMIC_RELAXED);
+            uint64_t prev = __atomic_load_n(&g_sahara_efs_max_end[efs_idx], __ATOMIC_RELAXED);
+            while (end > prev && !__atomic_compare_exchange_n(&g_sahara_efs_max_end[efs_idx], &prev, end,
+                                                              false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        }
+        return frc;
     }
 
     vfs_context_t vfs = vfs_context_current();
@@ -835,6 +930,14 @@ static int bb_sahara_vfs_read(void *ctx, uint32_t image_id, uint64_t offset, voi
             return SDX55_ERR_IO;
         }
         done += static_cast<size_t>(chunk - resid);
+    }
+    if (efs_idx >= 0) {
+        const uint64_t end = offset + len;
+        __atomic_fetch_add(&g_sahara_efs_reqs[efs_idx], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_sahara_efs_bytes[efs_idx], static_cast<uint64_t>(len), __ATOMIC_RELAXED);
+        uint64_t prev = __atomic_load_n(&g_sahara_efs_max_end[efs_idx], __ATOMIC_RELAXED);
+        while (end > prev && !__atomic_compare_exchange_n(&g_sahara_efs_max_end[efs_idx], &prev, end,
+                                                          false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     }
     return SDX55_OK;
 }
@@ -913,9 +1016,70 @@ static int bb_run_sahara_session(void)
     return sahara_rc;
 }
 
+static int bb_mhi_send_locked(uint32_t chan, const void *buf, size_t len)
+{
+    if (!g_mhi_lock) return sdx55_mhi_send_chan(&g_mhi, chan, buf, len);
+    IOLockLock(g_mhi_lock);
+    const int rc = sdx55_mhi_send_chan(&g_mhi, chan, buf, len);
+    IOLockUnlock(g_mhi_lock);
+    return rc;
+}
+
+static void bb_mhi_poll_state_locked(void)
+{
+    if (!g_mhi_lock) {
+        sdx55_mhi_poll_state(&g_mhi);
+        return;
+    }
+    IOLockLock(g_mhi_lock);
+    sdx55_mhi_poll_state(&g_mhi);
+    IOLockUnlock(g_mhi_lock);
+}
+
+static int bb_mhi_poll_rx_locked(uint32_t chan, uint32_t er_idx, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    if (!g_mhi_lock) return sdx55_mhi_poll_chan_rx(&g_mhi, chan, er_idx, buf, cap, out_len);
+    IOLockLock(g_mhi_lock);
+    const int rc = sdx55_mhi_poll_chan_rx(&g_mhi, chan, er_idx, buf, cap, out_len);
+    IOLockUnlock(g_mhi_lock);
+    return rc;
+}
+
+// Strictly READ-ONLY UFS preload into volatile RAM RMTFS buffer (ZERO UFS writes ever).
+static size_t bb_ufs_preload_part_ro(const char *primary, const char *fallback, uint8_t *dst, size_t dst_cap)
+{
+    if (!dst || dst_cap < 4096u || !&native_ufs_part_find || !&native_ufs_part_read) return 0u;
+    uint32_t lun = 0u;
+    uint64_t first = 0ULL, blocks = 0ULL;
+    bool found = (primary && native_ufs_part_find(primary, &lun, &first, &blocks) != 0);
+    if (!found && fallback) {
+        found = (native_ufs_part_find(fallback, &lun, &first, &blocks) != 0);
+    }
+    if (!found || blocks == 0ULL) return 0u;
+    const uint64_t max_blocks = dst_cap / 4096u;
+    const uint64_t to_read = (blocks < max_blocks) ? blocks : max_blocks;
+    size_t done = 0u;
+    for (uint64_t off = 0ULL; off < to_read; ) {
+        const uint64_t rem = to_read - off;
+        const uint32_t chunk = static_cast<uint32_t>(rem > 16ULL ? 16ULL : rem);
+        if (!native_ufs_part_read(lun, first + off, chunk, dst + done)) {
+            break;
+        }
+        done += static_cast<size_t>(chunk) * 4096u;
+        off += chunk;
+    }
+    return done;
+}
+
 static int bb_init_ram_rmtfs(void)
 {
-    // HARD SAFETY INVARIANT: strictly RAM-backed / read-only, ZERO UFS writes to modemst1/2/fsg/fsc!
+    // HARD SAFETY INVARIANT: strictly RAM-backed / read-only preload, ZERO UFS writes to modemst1/2/fsg/fsc!
+    static const char *const k_prim[SDX55_RMTFS_PART_COUNT] = {
+        "mdm1m9kefs1", "mdm1m9kefs2", "mdm1m9kefs3", "mdm1m9kefsc"
+    };
+    static const char *const k_fall[SDX55_RMTFS_PART_COUNT] = {
+        "modemst1", "modemst2", "fsg", "fsc"
+    };
     int rc = bb_dma_alloc(nullptr, ENUMA_BB_RMTFS_SHARED_SZ, &g_rmtfs_shared);
     if (rc != SDX55_OK) return rc;
     rc = sdx55_rmtfs_init(&g_rmtfs, static_cast<uint8_t *>(g_rmtfs_shared.cpu),
@@ -926,12 +1090,17 @@ static int bb_init_ram_rmtfs(void)
         g_rmtfs_ram_parts[i] = static_cast<uint8_t *>(IOMallocData(ENUMA_BB_RMTFS_PART_SZ));
         if (!g_rmtfs_ram_parts[i]) return SDX55_ERR_NOMEM;
         memset(g_rmtfs_ram_parts[i], 0, ENUMA_BB_RMTFS_PART_SZ);
+        const size_t seeded = bb_ufs_preload_part_ro(k_prim[i], k_fall[i],
+                                                     g_rmtfs_ram_parts[i], ENUMA_BB_RMTFS_PART_SZ);
+        g_rmtfs_seed_bytes[i] = static_cast<uint32_t>(seeded);
         const int ro = (i == SDX55_RMTFS_PART_FSG) ? 1 : 0;
         rc = sdx55_rmtfs_attach_part(&g_rmtfs, static_cast<enum sdx55_rmtfs_part_id>(i),
                                      g_rmtfs_ram_parts[i], ENUMA_BB_RMTFS_PART_SZ,
-                                     nullptr, 0u, ro);
+                                     (seeded > 0u) ? g_rmtfs_ram_parts[i] : nullptr, seeded, ro);
         if (rc != 0) return SDX55_ERR_IO;
     }
+    IOLog("enuma bb: RMTFS RO preload bytes=%u/%u/%u/%u (100%% RAM-only)\n",
+          g_rmtfs_seed_bytes[0], g_rmtfs_seed_bytes[1], g_rmtfs_seed_bytes[2], g_rmtfs_seed_bytes[3]);
     return SDX55_OK;
 }
 
@@ -962,6 +1131,9 @@ struct BbFirstErrSnap {
     int last_tx_rc;
     uint32_t ap2m_cfg;
     uint32_t ap2m_lvl;
+    uint32_t ap2ef_cfg;
+    uint32_t ap2ef_lvl;
+    uint32_t ch20_raw[11];
     uint32_t m1_cnt;
     uint32_t m2_cnt;
     uint32_t m0_to_cnt;
@@ -973,6 +1145,8 @@ struct BbFirstErrSnap {
 
 static BbFirstErrSnap g_snap_ok = {};
 static BbFirstErrSnap g_snap_err = {};
+/* 2-state atomic publish latch: 0=empty, 1=writing, 2=published (readable with acquire) */
+static volatile uint32_t g_snap_ok_latched = 0u;
 static volatile uint32_t g_snap_err_latched = 0u;
 static volatile int g_last_qrtr_tx_rc = 0;
 static volatile uint64_t g_dms_op_rx_ms = 0ULL;
@@ -986,7 +1160,6 @@ static void bb_capture_snap(BbFirstErrSnap *s, uint32_t trigger, int last_tx_rc)
 {
     if (!s) return;
     memset(s, 0, sizeof(*s));
-    s->valid = 1u;
     s->trigger = trigger;
     s->t_ms = bb_loc_now_ms();
     s->last_tx_rc = last_tx_rc;
@@ -1011,6 +1184,13 @@ static void bb_capture_snap(BbFirstErrSnap *s, uint32_t trigger, int last_tx_rc)
             t56 == SM8250_PCIE2_SPACE_TLMM_NORTH) {
             s->ap2m_cfg = pcie2_mmio_rd32(nullptr, t56, SM8250_MDM_GPIO_AP2MDM_STATUS * SM8250_TLMM_GPIO_STRIDE + SM8250_TLMM_GPIO_CFG_OFF);
             s->ap2m_lvl = pcie2_mmio_rd32(nullptr, t56, SM8250_MDM_GPIO_AP2MDM_STATUS * SM8250_TLMM_GPIO_STRIDE + SM8250_TLMM_GPIO_IN_OUT_OFF);
+        }
+        enum sm8250_pcie2_space t57 = sm8250_pcie2_tlmm_find_tile(&g_pcie, SM8250_MDM_GPIO_AP2MDM_ERRFATAL);
+        if (t57 == SM8250_PCIE2_SPACE_TLMM_WEST ||
+            t57 == SM8250_PCIE2_SPACE_TLMM_SOUTH ||
+            t57 == SM8250_PCIE2_SPACE_TLMM_NORTH) {
+            s->ap2ef_cfg = pcie2_mmio_rd32(nullptr, t57, SM8250_MDM_GPIO_AP2MDM_ERRFATAL * SM8250_TLMM_GPIO_STRIDE + SM8250_TLMM_GPIO_CFG_OFF);
+            s->ap2ef_lvl = pcie2_mmio_rd32(nullptr, t57, SM8250_MDM_GPIO_AP2MDM_ERRFATAL * SM8250_TLMM_GPIO_STRIDE + SM8250_TLMM_GPIO_IN_OUT_OFF);
         }
     }
     if (g_pcie.ops) {
@@ -1056,13 +1236,18 @@ static void bb_capture_snap(BbFirstErrSnap *s, uint32_t trigger, int last_tx_rc)
         s->ch20_sw_wp = static_cast<uint32_t>(g_mhi.chan_rings[SDX55_MHI_CHAN_IPCR_OUT].wp_idx);
         s->er4_rp = static_cast<uint32_t>(g_mhi.ev_rings[4].rp_idx);
         s->er2_rp = static_cast<uint32_t>(g_mhi.ev_rings[2].rp_idx);
+        memcpy(s->ch20_raw, &ch_c[SDX55_MHI_CHAN_IPCR_OUT], sizeof(s->ch20_raw));
     }
+    __atomic_store_n(&s->valid, 1u, __ATOMIC_RELEASE);
 }
 
 static void bb_maybe_latch_err_snap(uint32_t trigger, int last_tx_rc)
 {
-    if (__atomic_exchange_n(&g_snap_err_latched, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&g_snap_err_latched, &expected, 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         bb_capture_snap(&g_snap_err, trigger, last_tx_rc);
+        __atomic_store_n(&g_snap_err_latched, 2u, __ATOMIC_RELEASE);
     }
 }
 
@@ -1075,7 +1260,7 @@ static int bb_qrtr_send_rc(uint32_t local_port, uint32_t node, uint32_t port,
                                   ENUMA_BB_QRTR_LOCAL_NODE, local_port,
                                   node, port, message, length);
     if (rc == SDX55_OK) {
-        rc = sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+        rc = bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
     }
     __atomic_store_n(&g_last_qrtr_tx_rc, rc, __ATOMIC_RELEASE);
     if (rc != SDX55_OK) {
@@ -1105,7 +1290,7 @@ static void bb_qrtr_del_client(uint32_t local_port)
                              ENUMA_BB_QRTR_LOCAL_NODE, local_port,
                              0xFFFFFFFFu, SDX55_QRTR_PORT_CTRL,
                              ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-        (void)sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+        (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
     }
 }
 
@@ -1130,7 +1315,7 @@ static void bb_qrtr_announce_rmtfs(void)
                              ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
                              0xFFFFFFFFu, SDX55_QRTR_PORT_CTRL,
                              ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-        int rc = sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+        int rc = bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
         __atomic_store_n(&g_rmtfs_ann_rc, rc, __ATOMIC_RELEASE);
     }
 }
@@ -1154,7 +1339,7 @@ static void bb_qrtr_send_lookups(void)
                                  ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
                                  0xFFFFFFFFu, SDX55_QRTR_PORT_CTRL,
                                  ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-            (void)sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+            (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
         }
     }
 }
@@ -1181,7 +1366,7 @@ static void bb_qrtr_reply_lookup(uint32_t dst_node, uint32_t req_svc)
                                  ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
                                  dst_node, SDX55_QRTR_PORT_CTRL,
                                  ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-            (void)sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+            (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
         }
     }
     memset(ctrl, 0, sizeof(ctrl));
@@ -1193,7 +1378,7 @@ static void bb_qrtr_reply_lookup(uint32_t dst_node, uint32_t req_svc)
                              ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
                              dst_node, SDX55_QRTR_PORT_CTRL,
                              ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-        (void)sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
+        (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, pkt_len);
     }
 }
 
@@ -1357,7 +1542,7 @@ static void bb_qrtr_send_hello_and_sync(void)
                              ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
                              0xFFFFFFFFu, SDX55_QRTR_PORT_CTRL,
                              ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-        (void)sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, hello_len);
+        (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, hello_len);
     }
     bb_qrtr_announce_rmtfs();
     bb_qrtr_send_lookups();
@@ -1369,6 +1554,9 @@ static void baseband_worker(void *, wait_result_t)
     bb_wait_ufs_fw_ready(30000u);
     if (!g_ip_hw0_tx_lock) {
         g_ip_hw0_tx_lock = IOLockAlloc();
+    }
+    if (!g_mhi_lock) {
+        g_mhi_lock = IOLockAlloc();
     }
     AppsSmmuLock smmuGuard;
 
@@ -1479,13 +1667,17 @@ static void baseband_worker(void *, wait_result_t)
 
     enuma_baseband_diag[0] = 3u;
     // Configure mdm2ap_errfatal (GPIO 1) & mdm2ap_status (GPIO 3) as bias-disable inputs (fdt-live.dts mdm2ap_active).
+    // Explicitly drive ap2mdm_errfatal (GPIO 57) low (output 0, bias-disable, 16mA) so it never floats high.
     {
         enum sm8250_pcie2_space t1 = sm8250_pcie2_tlmm_find_tile(&g_pcie, SM8250_MDM_GPIO_MDM2AP_ERRFATAL);
         enum sm8250_pcie2_space t3 = sm8250_pcie2_tlmm_find_tile(&g_pcie, SM8250_MDM_GPIO_MDM2AP_STATUS);
+        enum sm8250_pcie2_space t57 = sm8250_pcie2_tlmm_find_tile(&g_pcie, SM8250_MDM_GPIO_AP2MDM_ERRFATAL);
         (void)sm8250_pcie2_tlmm_config_gpio_drv(&g_pcie, t1, SM8250_MDM_GPIO_MDM2AP_ERRFATAL, 0u,
                                                 SM8250_TLMM_CFG_PULL_NONE, SM8250_TLMM_CFG_DRV_2MA, 0, 0);
         (void)sm8250_pcie2_tlmm_config_gpio_drv(&g_pcie, t3, SM8250_MDM_GPIO_MDM2AP_STATUS, 0u,
                                                 SM8250_TLMM_CFG_PULL_NONE, SM8250_TLMM_CFG_DRV_2MA, 0, 0);
+        (void)sm8250_pcie2_tlmm_config_gpio_drv(&g_pcie, t57, SM8250_MDM_GPIO_AP2MDM_ERRFATAL, 0u,
+                                                SM8250_TLMM_CFG_PULL_NONE, SM8250_TLMM_CFG_DRV_16MA, 1, 0);
     }
     int mdm_rc = sm8250_pcie2_mdm_power_on(&g_pcie, 500u);
     const uint32_t mdm_status_lvl = static_cast<uint32_t>(pcie2_gpio_get(nullptr, SM8250_MDM_GPIO_MDM2AP_STATUS) != 0);
@@ -1697,6 +1889,7 @@ static void baseband_worker(void *, wait_result_t)
     enuma_baseband_diag[5] = static_cast<uint32_t>(g_mhi.exec_env);
     enuma_baseband_diag[6] = static_cast<uint32_t>(g_mhi.mhi_state);
     if (rc != SDX55_OK) {
+        bb_maybe_latch_err_snap(99u, rc);
         IOLog("enuma bb: IPCR channel start failed rc=%d ch=%u cc=0x%02x\n",
               rc, g_mhi.last_cmd_chan, g_mhi.last_cmd_cc);
         sdx55_mhi_deinit(&g_mhi);
@@ -1716,7 +1909,14 @@ static void baseband_worker(void *, wait_result_t)
 
     // Release AppsSmmuLock before entering steady-state QRTR <-> QcomBaseband + RMTFS pump.
     smmuGuard.unlock();
-    bb_capture_snap(&g_snap_ok, 0u, 0);
+    {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&g_snap_ok_latched, &expected, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            bb_capture_snap(&g_snap_ok, 0u, 0);
+            __atomic_store_n(&g_snap_ok_latched, 2u, __ATOMIC_RELEASE);
+        }
+    }
     sdx55_loc_fsm_init(&g_loc_fsm);
     __atomic_store_n(&g_bb_qrtr_active, 1u, __ATOMIC_RELEASE);
     uint32_t rmtfs_qmi_cnt = 0u;
@@ -1746,7 +1946,7 @@ static void baseband_worker(void *, wait_result_t)
         }
         if (now_ms - last_tick_ms >= 1000u) {
             last_tick_ms = now_ms;
-            sdx55_mhi_poll_state(&g_mhi);
+            bb_mhi_poll_state_locked();
             if (g_mhi.m2_wr_cnt > 0u && __atomic_load_n(&g_first_m2_ms, __ATOMIC_RELAXED) == 0ULL) {
                 __atomic_store_n(&g_first_m2_ms, now_ms, __ATOMIC_RELEASE);
             }
@@ -1770,8 +1970,8 @@ static void baseband_worker(void *, wait_result_t)
 
         for (unsigned burst = 0u; burst < 16u; ++burst) {
             size_t rx_len = 0u;
-            int rx_rc = sdx55_mhi_poll_chan_rx(&g_mhi, SDX55_MHI_CHAN_IPCR_IN, 2u,
-                                               g_bb_rx_buf, sizeof(g_bb_rx_buf), &rx_len);
+            int rx_rc = bb_mhi_poll_rx_locked(SDX55_MHI_CHAN_IPCR_IN, 2u,
+                                              g_bb_rx_buf, sizeof(g_bb_rx_buf), &rx_len);
             if (rx_rc != SDX55_OK || rx_len == 0u) break;
             did_work = true;
 
@@ -1804,7 +2004,7 @@ static void baseband_worker(void *, wait_result_t)
                                          ENUMA_BB_QRTR_LOCAL_NODE, SDX55_QRTR_PORT_CTRL,
                                          pkt.src_node, SDX55_QRTR_PORT_CTRL,
                                          ctrl, SDX55_QRTR_CTRL_PKT_SIZE) == SDX55_OK) {
-                    (void)sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, rtx_len);
+                    (void)bb_mhi_send_locked(SDX55_MHI_CHAN_IPCR_OUT, g_bb_tx_buf, rtx_len);
                 }
             }
 
@@ -1855,9 +2055,12 @@ static void baseband_worker(void *, wait_result_t)
                         enuma_baseband_diag[7] = 1u;
                         if (__atomic_load_n(&g_ip_hw0_ready, __ATOMIC_RELAXED) == 0u &&
                             __atomic_load_n(&g_ip_hw0_rc, __ATOMIC_RELAXED) == -1) {
-                            int drc = sdx55_mhi_setup_ip_hw0_rings(&g_mhi);
+                            int drc = SDX55_OK;
+                            if (g_mhi_lock) IOLockLock(g_mhi_lock);
+                            drc = sdx55_mhi_setup_ip_hw0_rings(&g_mhi);
                             if (drc == SDX55_OK) drc = sdx55_mhi_start_channel(&g_mhi, SDX55_MHI_CHAN_IP_HW0_OUT);
                             if (drc == SDX55_OK) drc = sdx55_mhi_start_channel(&g_mhi, SDX55_MHI_CHAN_IP_HW0_IN);
+                            if (g_mhi_lock) IOLockUnlock(g_mhi_lock);
                             __atomic_store_n(&g_ip_hw0_rc, drc, __ATOMIC_RELEASE);
                             if (drc == SDX55_OK) {
                                 __atomic_store_n(&g_ip_hw0_ready, 1u, __ATOMIC_RELEASE);
@@ -1953,8 +2156,8 @@ static void baseband_worker(void *, wait_result_t)
         if (__atomic_load_n(&g_ip_hw0_ready, __ATOMIC_ACQUIRE) != 0u) {
             for (unsigned dburst = 0u; dburst < 16u; ++dburst) {
                 size_t dl_len = 0u;
-                int dl_rc = sdx55_mhi_poll_chan_rx(&g_mhi, SDX55_MHI_CHAN_IP_HW0_IN, 8u,
-                                                   g_ip_hw0_rx_buf, sizeof(g_ip_hw0_rx_buf), &dl_len);
+                int dl_rc = bb_mhi_poll_rx_locked(SDX55_MHI_CHAN_IP_HW0_IN, 8u,
+                                                  g_ip_hw0_rx_buf, sizeof(g_ip_hw0_rx_buf), &dl_len);
                 if (dl_rc != SDX55_OK || dl_len == 0u) break;
                 did_work = true;
                 int qrc = sdx55_qmap_decode_iter(g_ip_hw0_rx_buf, dl_len, bb_ip_hw0_on_qmap_ip, nullptr);
@@ -2002,7 +2205,7 @@ extern "C" int coachz_modem_data_send(uint32_t mux, const uint8_t *ip, uint32_t 
     size_t qlen = 0u;
     int rc = sdx55_qmap_encode(g_ip_hw0_tx_buf, sizeof(g_ip_hw0_tx_buf), &qlen, mux, ip, length);
     if (rc == SDX55_OK) {
-        rc = sdx55_mhi_send_chan(&g_mhi, SDX55_MHI_CHAN_IP_HW0_OUT, g_ip_hw0_tx_buf, qlen);
+        rc = bb_mhi_send_locked(SDX55_MHI_CHAN_IP_HW0_OUT, g_ip_hw0_tx_buf, qlen);
     }
     IOLockUnlock(g_ip_hw0_tx_lock);
     if (rc == SDX55_OK) {
@@ -2052,13 +2255,15 @@ static int bb_fmt_snap(const char *tag, const BbFirstErrSnap *s, char *out, size
     if (!s || !s->valid || !out || cap == 0u) return 0;
     return snprintf(out, cap,
                     "%s trig=%u t=%llu st=0x%x ctrl=0x%x vid=0x%x cmd=0x%x bar=0x%x elbi=0x%x ltssm=0x%x "
-                    "g_st=%u g_ef=%u ap2m=0x%x/%u rclk=0x%x eplk=0x%x l1ss=0x%x er=%u/%u txrc=%d "
+                    "g_st=%u g_ef=%u ap2m=0x%x/%u ap2ef=0x%x/%u rclk=0x%x eplk=0x%x l1ss=0x%x er=%u/%u txrc=%d "
                     "m1=%u m2=%u@%llu m0to=%u dmst=%llu rmt=%u/%d "
-                    "rbase=0x%llx rlen=0x%llx rp=0x%llx wp=0x%llx sw=%u/%u\r\n",
+                    "rbase=0x%llx rlen=0x%llx rp=0x%llx wp=0x%llx sw=%u/%u\r\n"
+                    "%s_CH20 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\r\n",
                     tag, s->trigger, static_cast<unsigned long long>(s->t_ms),
                     s->bar0_mhi_st, s->bar0_mhi_ctrl, s->ep_vid_did, s->ep_cmd, s->ep_bar0,
                     s->elbi_stts, s->parf_ltssm, s->gpio_mdm_st, s->gpio_mdm_err,
                     s->ap2m_cfg, s->ap2m_lvl,
+                    s->ap2ef_cfg, s->ap2ef_lvl,
                     s->rc_lnkctl, s->ep_lnkctl, s->ep_l1ss_ctl1,
                     s->er4_rp, s->er2_rp, s->last_tx_rc,
                     s->m1_cnt, s->m2_cnt, static_cast<unsigned long long>(s->first_m2_ms),
@@ -2068,18 +2273,49 @@ static int bb_fmt_snap(const char *tag, const BbFirstErrSnap *s, char *out, size
                     static_cast<unsigned long long>(s->ch20_rlen),
                     static_cast<unsigned long long>(s->ch20_rp),
                     static_cast<unsigned long long>(s->ch20_wp),
-                    s->ch20_sw_rp, s->ch20_sw_wp);
+                    s->ch20_sw_rp, s->ch20_sw_wp,
+                    tag,
+                    s->ch20_raw[0], s->ch20_raw[1], s->ch20_raw[2], s->ch20_raw[3],
+                    s->ch20_raw[4], s->ch20_raw[5], s->ch20_raw[6], s->ch20_raw[7],
+                    s->ch20_raw[8], s->ch20_raw[9], s->ch20_raw[10]);
 }
 
 extern "C" int enuma_baseband_get_snap_lines(char *out, size_t cap)
 {
     if (!out || cap == 0u) return -1;
     int n = 0;
-    int w1 = bb_fmt_snap("BB_SNAP_OK", &g_snap_ok, out, cap);
-    if (w1 > 0 && static_cast<size_t>(w1) < cap) n = w1;
-    if (__atomic_load_n(&g_snap_err_latched, __ATOMIC_ACQUIRE) != 0u && g_snap_err.valid) {
+    if (__atomic_load_n(&g_snap_ok_latched, __ATOMIC_ACQUIRE) == 2u) {
+        int w1 = bb_fmt_snap("BB_SNAP_OK", &g_snap_ok, out, cap);
+        if (w1 > 0 && static_cast<size_t>(w1) < cap) n = w1;
+    }
+    if (__atomic_load_n(&g_snap_err_latched, __ATOMIC_ACQUIRE) == 2u) {
         int w2 = bb_fmt_snap("BB_SNAP_ERR", &g_snap_err, out + n, cap - static_cast<size_t>(n));
-        if (w2 > 0) n += w2;
+        if (w2 > 0 && static_cast<size_t>(n + w2) < cap) n += w2;
+    }
+    int w3 = snprintf(out + n, cap - static_cast<size_t>(n),
+                      "BB_RMTFS seed=%u/%u/%u/%u req=%u open=%u alloc=%u r=%u w=%u err=%u last_err=%u sync=%u lkp=%u ann=%d\r\n"
+                      "BB_SAH_EFS id16=%u:%u:%llu:%llu id17=%u:%u:%llu:%llu id20=%u:%u:%llu:%llu\r\n",
+                      g_rmtfs_seed_bytes[0], g_rmtfs_seed_bytes[1], g_rmtfs_seed_bytes[2], g_rmtfs_seed_bytes[3],
+                      g_rmtfs.req_count, g_rmtfs.open_cnt, g_rmtfs.alloc_cnt,
+                      g_rmtfs.rw_read_cnt, g_rmtfs.rw_write_cnt, g_rmtfs.dev_err_cnt,
+                      g_rmtfs.last_err, g_rmtfs.sync_count,
+                      __atomic_load_n(&g_rmtfs_lookup_cnt, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_rmtfs_ann_rc, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_sahara_efs_src[0], __ATOMIC_ACQUIRE),
+                      __atomic_load_n(&g_sahara_efs_reqs[0], __ATOMIC_RELAXED),
+                      static_cast<unsigned long long>(__atomic_load_n(&g_sahara_efs_max_end[0], __ATOMIC_RELAXED)),
+                      static_cast<unsigned long long>(__atomic_load_n(&g_sahara_efs_bytes[0], __ATOMIC_RELAXED)),
+                      __atomic_load_n(&g_sahara_efs_src[1], __ATOMIC_ACQUIRE),
+                      __atomic_load_n(&g_sahara_efs_reqs[1], __ATOMIC_RELAXED),
+                      static_cast<unsigned long long>(__atomic_load_n(&g_sahara_efs_max_end[1], __ATOMIC_RELAXED)),
+                      static_cast<unsigned long long>(__atomic_load_n(&g_sahara_efs_bytes[1], __ATOMIC_RELAXED)),
+                      __atomic_load_n(&g_sahara_efs_src[2], __ATOMIC_ACQUIRE),
+                      __atomic_load_n(&g_sahara_efs_reqs[2], __ATOMIC_RELAXED),
+                      static_cast<unsigned long long>(__atomic_load_n(&g_sahara_efs_max_end[2], __ATOMIC_RELAXED)),
+                      static_cast<unsigned long long>(__atomic_load_n(&g_sahara_efs_bytes[2], __ATOMIC_RELAXED)));
+    if (w3 > 0) {
+        if (static_cast<size_t>(n + w3) < cap) n += w3;
+        else n = static_cast<int>(cap - 1u);
     }
     return n;
 }
