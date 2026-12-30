@@ -86,7 +86,75 @@ def stage(text):
     if text.count(decl_anchor) != 1:
         raise ValueError("thread.c audio_active anchor differs")
     text = text.replace(decl_anchor, decl_anchor + "\nvolatile uint32_t enuma_cpumon_diag[2] = {0u, 0u};", 1)
-    return text.replace(a2, r2, 1)
+    text = text.replace(a2, r2, 1)
+    helper_code = """
+int
+enuma_dump_proc_threads(const char *match, char *out, size_t cap)
+{
+\tif (match == NULL || match[0] == '\\0' || out == NULL || cap < 64u) {
+\t\treturn -1;
+\t}
+\tsize_t pos = 0u;
+\tint found_procs = 0;
+\tlck_mtx_lock(&tasks_threads_lock);
+\ttask_t t;
+\tqueue_iterate(&tasks, t, task_t, tasks) {
+\t\tif (t == TASK_NULL || !t->active) {
+\t\t\tcontinue;
+\t\t}
+\t\tvoid *bi = get_bsdtask_info(t);
+\t\tif (bi == NULL) {
+\t\t\tcontinue;
+\t\t}
+\t\tconst char *pn = proc_name_address(bi);
+\t\tif (pn == NULL || strnstr(pn, match, 32u) == NULL) {
+\t\t\tcontinue;
+\t\t}
+\t\tint pid = task_pid(t);
+\t\tint n = snprintf(out + pos, cap - pos, "PROC pid=%d name=%.24s thr=%d\\r\\n",
+\t\t    pid, pn, t->thread_count);
+\t\tif (n > 0 && (size_t)n < cap - pos) {
+\t\t\tpos += (size_t)n;
+\t\t}
+\t\tfound_procs++;
+\t\tint shown = 0;
+\t\tthread_t th;
+\t\tqueue_iterate(&t->threads, th, thread_t, task_threads) {
+\t\t\tif (shown >= 16 || pos + 160u >= cap) {
+\t\t\t\tbreak;
+\t\t\t}
+\t\t\tuint64_t upc = 0ULL, ulr = 0ULL;
+\t\t\tif (th->machine.upcb != NULL) {
+\t\t\t\tupc = (uint64_t)get_saved_state_pc(th->machine.upcb);
+\t\t\t\tulr = (uint64_t)get_saved_state_lr(th->machine.upcb);
+\t\t\t}
+\t\t\tuint64_t cont = (uint64_t)(uintptr_t)th->continuation;
+\t\t\tuint64_t wev = (uint64_t)(uintptr_t)th->wait_event;
+\t\t\tint tn = snprintf(out + pos, cap - pos,
+\t\t\t    "  tid=%llu st=0x%x pri=%d bh=%u wev=0x%llx cont=0x%llx pc=0x%llx lr=0x%llx\\r\\n",
+\t\t\t    (unsigned long long)th->thread_id,
+\t\t\t    (unsigned int)th->state,
+\t\t\t    (int)th->sched_pri,
+\t\t\t    (unsigned int)th->block_hint,
+\t\t\t    (unsigned long long)wev,
+\t\t\t    (unsigned long long)cont,
+\t\t\t    (unsigned long long)upc,
+\t\t\t    (unsigned long long)ulr);
+\t\t\tif (tn > 0 && (size_t)tn < cap - pos) {
+\t\t\t\tpos += (size_t)tn;
+\t\t\t}
+\t\t\tshown++;
+\t\t}
+\t\tif (pos + 64u >= cap) {
+\t\t\tbreak;
+\t\t}
+\t}
+\tlck_mtx_unlock(&tasks_threads_lock);
+\tout[pos] = '\\0';
+\treturn found_procs;
+}
+"""
+    return text + helper_code
 
 
 def build(headers, output):

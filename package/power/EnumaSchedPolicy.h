@@ -356,6 +356,43 @@ static inline bool enuma_ddr_bw_should_boost(bool panel_dark,
     return hold_until_ns && (*hold_until_ns != 0ULL) && (now_ns < *hold_until_ns);
 }
 
+/* Aggregate per-core utilization (permille) across a cluster [first_cpu, end_cpu),
+ * clamped to 1000 so a single CPU-bound thread migrating across cores is not
+ * under-counted (e.g. 333+333+333 -> 999) while idle stays near 0. */
+static inline uint32_t enuma_cpufreq_cluster_util_pm(const uint32_t cpu_util_pm[8],
+                                                     uint32_t first_cpu,
+                                                     uint32_t end_cpu)
+{
+    if (!cpu_util_pm || first_cpu >= end_cpu || end_cpu > 8u) {
+        return 0u;
+    }
+    uint32_t sum = 0u;
+    for (uint32_t c = first_cpu; c < end_cpu; ++c) {
+        sum += cpu_util_pm[c];
+        if (sum >= 1000u) {
+            return 1000u;
+        }
+    }
+    return sum;
+}
+
+/* Track foreground QUANTUM_EXPIRY events over a 4-tick (32 ms) sliding window.
+ * A single CPU-bound thread hits 1 expiry per 10 ms quantum, so >= 2 in 32 ms
+ * triggers boost promptly while desktop idle (0 expiries) stays silent. */
+static inline bool enuma_cpufreq_qexp_window_boost(uint32_t qexp_win[4],
+                                                   uint32_t *win_idx,
+                                                   uint32_t qexp_tick)
+{
+    if (!qexp_win || !win_idx) {
+        return false;
+    }
+    const uint32_t idx = (*win_idx) & 3u;
+    qexp_win[idx] = qexp_tick;
+    *win_idx = (idx + 1u) & 3u;
+    uint32_t total = qexp_win[0] + qexp_win[1] + qexp_win[2] + qexp_win[3];
+    return total >= 2u;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -78,6 +78,7 @@ extern "C" volatile uint64_t enuma_fp_cluster_pages __attribute__((weak_import))
 extern "C" volatile uint64_t enuma_fp_fault_us __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_fp_dec_pages __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_fp_dec_us __attribute__((weak_import));
+extern "C" int enuma_dump_proc_threads(const char *match, char *out, size_t cap) __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_venus_civac_calls __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_venus_civac_bytes __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_venus_civac_us __attribute__((weak_import));
@@ -3982,6 +3983,23 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                  static_cast<unsigned long long>((&enuma_fp_dec_pages != nullptr) ? __atomic_load_n(&enuma_fp_dec_pages, __ATOMIC_RELAXED) : 0ULL),
                  static_cast<unsigned long long>((&enuma_fp_dec_us != nullptr) ? __atomic_load_n(&enuma_fp_dec_us, __ATOMIC_RELAXED) : 0ULL));
         tx_enqueue_str(c, pline);
+    } else if (strncmp(cmd, "stall ", 6) == 0) {
+        const char *match = skip_spaces(cmd + 6);
+        if (!&enuma_dump_proc_threads) {
+            tx_enqueue_str(c, "ERR_STALL_NOT_LINKED\r\n");
+        } else if (match[0] == '\0') {
+            tx_enqueue_str(c, "ERR_STALL_USAGE\r\n");
+        } else {
+            static char s_stall_buf[3072];
+            const int found = enuma_dump_proc_threads(match, s_stall_buf, sizeof(s_stall_buf));
+            char hdr[64];
+            snprintf(hdr, sizeof(hdr), "STALL_OK found=%d\r\n", found);
+            tx_enqueue_str(c, hdr);
+            if (found > 0) {
+                tx_enqueue_str(c, s_stall_buf);
+            }
+            tx_enqueue_str(c, "=== END STALL ===\r\n");
+        }
     } else if (strcmp(cmd, "help") == 0) {
         tx_enqueue_str(c, "commands: ping | status | batt | torch [0..1000] | bt | psci [0..4] | dpu | fps | fps-reset | gpu | wifi | bb | audio | audio-retry | audio-tone | orient <1..4|auto> | rtc | rtc-set <epoch> | tap | swipe | key | snap [preview|full] | ls | cat | klog | trace-start | trace-stop | trace-dump | fw-open | fw-hex | fw-close | temp | crash | fastboot | reboot-fastboot | reboot | help\r\n");
     } else if (cmd[0] != '\0') {

@@ -216,6 +216,44 @@ static void test_ddr_bw_hold(void)
     printf("PASS: test_ddr_bw_hold\n");
 }
 
+static void test_cluster_util_and_qexp_window(void)
+{
+    uint32_t mig[8] = {0u, 0u, 0u, 0u, 333u, 333u, 333u, 0u};
+    assert(enuma_cpufreq_cluster_util_pm(mig, 4u, 7u) == 999u);
+    assert(enuma_cpufreq_cluster_util_pm(mig, 0u, 4u) == 0u);
+    assert(enuma_cpufreq_cluster_util_pm(mig, 7u, 8u) == 0u);
+
+    uint32_t sat[8] = {600u, 600u, 0u, 0u, 800u, 800u, 0u, 1000u};
+    assert(enuma_cpufreq_cluster_util_pm(sat, 0u, 4u) == 1000u);
+    assert(enuma_cpufreq_cluster_util_pm(sat, 4u, 7u) == 1000u);
+    assert(enuma_cpufreq_cluster_util_pm(sat, 7u, 8u) == 1000u);
+
+    uint32_t idle[8] = {10u, 10u, 5u, 5u, 10u, 10u, 10u, 0u};
+    assert(enuma_cpufreq_cluster_util_pm(idle, 0u, 4u) == 30u);
+    assert(enuma_cpufreq_cluster_util_pm(idle, 4u, 7u) == 30u);
+    assert(enuma_cpufreq_cluster_util_pm(NULL, 0u, 4u) == 0u);
+    assert(enuma_cpufreq_cluster_util_pm(idle, 4u, 4u) == 0u);
+    assert(enuma_cpufreq_cluster_util_pm(idle, 0u, 9u) == 0u);
+
+    uint32_t win[4] = {0u, 0u, 0u, 0u};
+    uint32_t idx = 0u;
+    /* Idle: continuous zeros never trigger */
+    for (int i = 0; i < 8; ++i) {
+        assert(!enuma_cpufreq_qexp_window_boost(win, &idx, 0u));
+    }
+    /* Single CPU-bound thread: 1 expiry every 2 ticks triggers on the 2nd expiry */
+    assert(!enuma_cpufreq_qexp_window_boost(win, &idx, 1u));
+    assert(!enuma_cpufreq_qexp_window_boost(win, &idx, 0u));
+    assert(enuma_cpufreq_qexp_window_boost(win, &idx, 1u));
+    assert(enuma_cpufreq_qexp_window_boost(win, &idx, 0u));
+    /* Falls back to false once window clears */
+    assert(!enuma_cpufreq_qexp_window_boost(win, &idx, 0u));
+    assert(!enuma_cpufreq_qexp_window_boost(win, &idx, 0u));
+    assert(!enuma_cpufreq_qexp_window_boost(NULL, &idx, 1u));
+
+    printf("PASS: test_cluster_util_and_qexp_window\n");
+}
+
 int main(void)
 {
     test_dual_gate_and_panel_dark();
@@ -225,6 +263,7 @@ int main(void)
     test_gpu_lease_seqlock();
     test_heavy_framing_and_conn_tg();
     test_ddr_bw_hold();
+    test_cluster_util_and_qexp_window();
     printf("ALL SCHED POLICY TESTS PASS\n");
     return 0;
 }

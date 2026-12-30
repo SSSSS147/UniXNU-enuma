@@ -1,7 +1,7 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -170,6 +170,71 @@
+@@ -170,6 +170,74 @@
  	});
  }
  
@@ -47,6 +47,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	    strcmp(vn, "pso-v2") == 0 || strcmp(vn, "pso-v1") == 0 ||
 +	    strcmp(vn, "air-v3") == 0 || strcmp(vn, "nircache") == 0 ||
 +	    strcmp(vn, "cs4k") == 0 || strcmp(vn, "fp-cache") == 0 ||
++	    strcmp(vn, "NativeAdrenoMetalV2-msl-modules") == 0 ||
++	    strcmp(vn, "NativeAdrenoMetalV2-msl-cache") == 0 ||
++	    (vlen >= 9 && strncmp(vn, ".nm_probe", 9) == 0) ||
 +	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmpso") == 0) ||
 +	    (vlen > 6 && strcmp(vn + vlen - 6, ".nmir3") == 0) ||
 +	    (vlen > 5 && strcmp(vn + vlen - 5, ".cs4k") == 0) ||
@@ -153,6 +156,16 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	VFS_KERNEL_DEBUG_START1(57, vp);
  	MAC_CHECK(vnode_check_rename_from, cred, dvp, mac_vnode_label(dvp), vp,
  	    mac_vnode_label(vp), cnp);
+@@ -2081,6 +2152,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(vp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(65, vp);
+ 	MAC_CHECK(vnode_check_setmode, cred, vp, mac_vnode_label(vp), mode);
+ 	VFS_KERNEL_DEBUG_END1(65, vp);
 @@ -2066,6 +2137,9 @@
  	if (!mac_cred_check_enforce(cred)) {
  		return 0;

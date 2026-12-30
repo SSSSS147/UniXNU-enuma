@@ -468,10 +468,9 @@ static void cpufreq_worker(void *, wait_result_t)
         const bool boot_boost = thermal_boost_ok && !ui_ready && boot_boost_time_ok;
         const uint32_t qexp = __atomic_exchange_n(&g_ui_quantum_expiries, 0u, __ATOMIC_RELAXED);
         static uint64_t s_qexp_boost_until_ns = 0ULL;
-        if (qexp >= 2u && thermal_boost_ok && ui_ready &&
-            __atomic_load_n(&enuma_sched_panel_dark, __ATOMIC_ACQUIRE) == 0u) {
-            s_qexp_boost_until_ns = now_ns + 200ULL * 1000000ULL;
-        }
+        static uint32_t s_qexp_win[4] = {};
+        static uint32_t s_qexp_win_idx = 0u;
+        const bool qexp_win_hit = enuma_cpufreq_qexp_window_boost(s_qexp_win, &s_qexp_win_idx, qexp);
         const uint64_t wi_ovr_until = __atomic_load_n(&enuma_wi_overrun_until_ns, __ATOMIC_ACQUIRE);
         const bool wi_boost = thermal_boost_ok && ui_ready &&
                               ((wi_ovr_until != 0ULL && now_ns < wi_ovr_until) ||
@@ -544,37 +543,18 @@ static void cpufreq_worker(void *, wait_result_t)
             __atomic_store_n(&enuma_sched_compute_burst_ns, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&enuma_sched_touch_boost_until_ns, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&enuma_wi_overrun_until_ns, 0ULL, __ATOMIC_RELEASE);
+            s_qexp_win[0] = s_qexp_win[1] = s_qexp_win[2] = s_qexp_win[3] = 0u;
+            s_qexp_boost_until_ns = 0ULL;
         } else if (touch_boost) {
             const uint64_t cur_tb = __atomic_load_n(&enuma_sched_touch_boost_until_ns, __ATOMIC_RELAXED);
             const uint64_t want_tb = now_ns + 300ULL * 1000000ULL;
             if (want_tb > cur_tb)
                 __atomic_store_n(&enuma_sched_touch_boost_until_ns, want_tb, __ATOMIC_RELEASE);
         }
-        const uint64_t last_activity_ns = (last_touch_ns > last_frame_ns) ? last_touch_ns : last_frame_ns;
-        const uint64_t last_wifi_io_ns = (&enuma_wifi_last_io_ns)
-            ? __atomic_load_n(&enuma_wifi_last_io_ns, __ATOMIC_ACQUIRE) : 0ULL;
-        const bool wifi_active = (last_wifi_io_ns != 0ULL) &&
-                                 (now_ns <= last_wifi_io_ns || (now_ns - last_wifi_io_ns) <= 500ULL * 1000000ULL);
-        const bool bright_idle_drop = ui_ready && !boot_boost && !touch_boost && !miss_boost &&
-                                      !frame_floor && !wifi_active && (idle_drop_ms > 0u) &&
-                                      (__atomic_load_n(&native_adreno_metal_diag.inflight, __ATOMIC_RELAXED) == 0u) &&
-                                      (last_activity_ns == 0ULL || (now_ns > last_activity_ns && (now_ns - last_activity_ns) >= idle_drop_ns));
-        /* Dynamic LPDDR5/LLCC (MC0/SH0) 960 ms burst hold: raise during interactive/GPU/launch bursts,
-         * drop to low-power tier when screen is off or desktop is bright-idle. */
-        if (&enuma_ddr_bw_set_level != nullptr) {
-            static uint64_t s_ddr_hold_until_ns = 0ULL;
-            static uint32_t s_ddr_last_want = 0xFFFFFFFFu;
-            const bool ddr_burst = !ui_ready || (!screen_off && (boot_boost || full_boost || frame_activity || venus_playing));
-            const uint32_t ddr_want = enuma_ddr_bw_should_boost(
-                screen_off, bright_idle_drop, ddr_burst, now_ns, &s_ddr_hold_until_ns) ? 1u : 0u;
-            if (ddr_want != s_ddr_last_want) {
-                if (enuma_ddr_bw_set_level(ddr_want) == 0) {
-                    s_ddr_last_want = ddr_want;
-                }
-            }
-        }
 
-        // Sample per-CPU busy/idle ticks over max(win64ms, fast16ms) sliding windows.
+        // Sample per-CPU busy/idle ticks over max(win64ms, fast16ms) sliding windows
+        // BEFORE bright_idle_drop / DDR bandwidth gating so single-threaded CPU-bound
+        // work (e.g. dyld4 PrebuiltLoaderSet build during cold launch) is never throttled.
         uint32_t cpu_util_pm[8] = {};
         const unsigned int ncpu = (processor_count < 8u) ? processor_count : 8u;
         const uint32_t fast_idx = (ring_idx + kCpuRingLen - kCpuFastWin) % kCpuRingLen;
@@ -608,6 +588,47 @@ static void cpufreq_worker(void *, wait_result_t)
         ring_idx = (ring_idx + 1u) % kCpuRingLen;
         if (ring_idx == 0u) ring_warm = true;
 
+        uint32_t u0_pm = 0u, u1_pm = 0u, u2_pm = 0u, max_util_pm = 0u, sum_util_pm = 0u;
+        if (ring_warm) {
+            u0_pm = enuma_cpufreq_cluster_util_pm(cpu_util_pm, 0u, 4u);
+            u1_pm = enuma_cpufreq_cluster_util_pm(cpu_util_pm, 4u, 7u);
+            u2_pm = cpu_util_pm[7];
+            for (unsigned int c = 0u; c < ncpu; ++c) {
+                if (cpu_util_pm[c] > max_util_pm) max_util_pm = cpu_util_pm[c];
+                sum_util_pm += cpu_util_pm[c];
+            }
+        }
+
+        const uint64_t last_activity_ns = (last_touch_ns > last_frame_ns) ? last_touch_ns : last_frame_ns;
+        const uint64_t last_wifi_io_ns = (&enuma_wifi_last_io_ns)
+            ? __atomic_load_n(&enuma_wifi_last_io_ns, __ATOMIC_ACQUIRE) : 0ULL;
+        const bool wifi_active = (last_wifi_io_ns != 0ULL) &&
+                                 (now_ns <= last_wifi_io_ns || (now_ns - last_wifi_io_ns) <= 500ULL * 1000000ULL);
+        const bool qexp_heavy = (max_util_pm >= 700u || u1_pm >= 800u || u2_pm >= 800u);
+        if (qexp_win_hit && qexp_heavy && thermal_boost_ok && ui_ready &&
+            __atomic_load_n(&enuma_sched_panel_dark, __ATOMIC_ACQUIRE) == 0u) {
+            s_qexp_boost_until_ns = now_ns + 250ULL * 1000000ULL;
+        }
+        const bool bright_idle_drop = ui_ready && !boot_boost && !touch_boost && !miss_boost &&
+                                      !frame_floor && !wifi_active && (idle_drop_ms > 0u) &&
+                                      (max_util_pm < 250u) && (u1_pm < 350u) && (u2_pm < 250u) &&
+                                      (__atomic_load_n(&native_adreno_metal_diag.inflight, __ATOMIC_RELAXED) == 0u) &&
+                                      (last_activity_ns == 0ULL || (now_ns > last_activity_ns && (now_ns - last_activity_ns) >= idle_drop_ns));
+        /* Dynamic LPDDR5/LLCC (MC0/SH0) 960 ms burst hold: raise during interactive/GPU/launch/compute bursts,
+         * drop to low-power tier when screen is off or desktop is bright-idle. */
+        if (&enuma_ddr_bw_set_level != nullptr) {
+            static uint64_t s_ddr_hold_until_ns = 0ULL;
+            static uint32_t s_ddr_last_want = 0xFFFFFFFFu;
+            const bool ddr_burst = !ui_ready || (!screen_off && (boot_boost || full_boost || frame_activity || venus_playing || u1_pm >= 800u || u2_pm >= 800u));
+            const uint32_t ddr_want = enuma_ddr_bw_should_boost(
+                screen_off, bright_idle_drop, ddr_burst, now_ns, &s_ddr_hold_until_ns) ? 1u : 0u;
+            if (ddr_want != s_ddr_last_want) {
+                if (enuma_ddr_bw_set_level(ddr_want) == 0) {
+                    s_ddr_last_want = ddr_want;
+                }
+            }
+        }
+
         uint32_t want0 = 0u, want1 = 0u, want2 = 0u;
         if (!ui_ready && boot_boost) {
             uint64_t cb_now = 0ULL;
@@ -615,21 +636,18 @@ static void cpufreq_worker(void *, wait_result_t)
             __atomic_store_n(&enuma_sched_compute_burst_ns, cb_now + 200000000ULL, __ATOMIC_RELAXED);
         }
         if (ring_warm) {
-            uint32_t u0 = 0u, u1 = 0u, u2 = cpu_util_pm[7];
-            for (uint32_t c = 0u; c < 4u; ++c) if (cpu_util_pm[c] > u0) u0 = cpu_util_pm[c];
-            for (uint32_t c = 4u; c < 7u; ++c) if (cpu_util_pm[c] > u1) u1 = cpu_util_pm[c];
             auto cluster_want = [&](const struct epss_domain &dom, uint32_t util_pm, bool do_boost) -> uint32_t {
                 if (dom.rows == 0u) return 0u;
-                if (do_boost) return dom.rows - 1u;
+                if (do_boost || util_pm >= 800u) return dom.rows - 1u;
                 const uint32_t cur_khz = (dom.cur_idx < dom.rows && dom.freq_khz[dom.cur_idx] > 0u)
                     ? dom.freq_khz[dom.cur_idx]
                     : dom.freq_khz[dom.rows - 1u];
                 const uint32_t need_khz = (cur_khz * util_pm * 5u) / 4000u; // 1.25x headroom on current OPP
                 return pick_row_for_khz(dom, need_khz);
             };
-            want0 = cluster_want(doms[EPSS_DOM_SILVER], u0, boot_boost);
-            want1 = cluster_want(doms[EPSS_DOM_GOLD],   u1, full_boost);
-            want2 = cluster_want(doms[EPSS_DOM_PRIME],  u2, full_boost);
+            want0 = cluster_want(doms[EPSS_DOM_SILVER], u0_pm, boot_boost);
+            want1 = cluster_want(doms[EPSS_DOM_GOLD],   u1_pm, full_boost);
+            want2 = cluster_want(doms[EPSS_DOM_PRIME],  u2_pm, full_boost);
         } else {
             uint32_t ncpus = __atomic_load_n(&processor_avail_count, __ATOMIC_RELAXED);
             if (ncpus == 0u) ncpus = 8u;
@@ -643,12 +661,7 @@ static void cpufreq_worker(void *, wait_result_t)
             want2 = compute_cluster_target(doms[EPSS_DOM_PRIME].rows,  15u, 45u, load_pct, full_boost);
         }
 
-        uint32_t u0_pm = 0u, u1_pm = 0u, u2_pm = 0u, sum_util_pm = 0u;
         if (ring_warm) {
-            u2_pm = cpu_util_pm[7];
-            for (uint32_t c = 0u; c < 4u; ++c) if (cpu_util_pm[c] > u0_pm) u0_pm = cpu_util_pm[c];
-            for (uint32_t c = 4u; c < 7u; ++c) if (cpu_util_pm[c] > u1_pm) u1_pm = cpu_util_pm[c];
-            for (uint32_t c = 0u; c < 8u; ++c) sum_util_pm += cpu_util_pm[c];
             static uint32_t s_compute_sat_ticks = 0u;
             if (!screen_off && (u1_pm >= 800u || u2_pm >= 800u)) {
                 if (++s_compute_sat_ticks >= ENUMA_SCHED_COMPUTE_TICKS) {
@@ -674,10 +687,6 @@ static void cpufreq_worker(void *, wait_result_t)
             want2 = apply_pct_floor(want2, doms[EPSS_DOM_PRIME].rows,  92u);
         }
 
-        uint32_t max_util_pm = 0u;
-        for (unsigned int c = 0u; c < ncpu; ++c) {
-            if (cpu_util_pm[c] > max_util_pm) max_util_pm = cpu_util_pm[c];
-        }
         uint32_t out_s = want0, out_g = want1, out_p = want2;
         uint32_t out_l3 = 0u;
         bool use_direct_l3 = false;
