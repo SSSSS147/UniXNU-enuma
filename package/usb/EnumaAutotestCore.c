@@ -162,7 +162,8 @@ static const char *const k_ls_extra_prefixes[] = {
     "/private/var/db",
     "/Applications",
     "/private/var/installd",
-    "/private/var/mobile/Containers/Data/Application"
+    "/private/var/mobile/Containers/Data/Application",
+    "/private/var/mobile/Library/Caches/com.nativeadreno.metal"
 };
 
 static int path_syntax_valid(const char *path)

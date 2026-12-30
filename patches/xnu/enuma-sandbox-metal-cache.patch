@@ -1,37 +1,157 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -1676,6 +1676,33 @@
+@@ -170,6 +170,53 @@
+ 	});
+ }
+ 
++
++static bool
++enuma_path_prefix_match(const char *path, const char *prefix, size_t plen)
++{
++	return strncmp(path, prefix, plen) == 0 &&
++	    (path[plen] == '\0' || path[plen] == '/');
++}
++
++/*
++ * enuma: allow container-sandboxed apps and cross-UID daemons full lifecycle
++ * access to shared NativeMetal shader cache, cs4k cache, and FairPlay cache.
++ * Guard vn_getpath() behind an O(1) v_name filter so unrelated VFS calls
++ * never take the global namecache lock.
++ */
++static bool
++enuma_is_allowed_shared_cache_vnode(struct vnode *vp)
++{
++	if (vp == NULL || vp->v_name == NULL) {
++		return false;
++	}
++	const char *vn = vp->v_name;
++	size_t vlen = strlen(vn);
++	bool maybe_cache = (strcmp(vn, "com.nativeadreno.metal") == 0 ||
++	    strcmp(vn, "pso-v2") == 0 || strcmp(vn, "pso-v1") == 0 ||
++	    strcmp(vn, "air-v3") == 0 || strcmp(vn, "nircache") == 0 ||
++	    strcmp(vn, "cs4k") == 0 || strcmp(vn, "fp-cache") == 0 ||
++	    (vlen > 5 && strcmp(vn + vlen - 5, ".cs4k") == 0) ||
++	    (vlen > 5 && strcmp(vn + vlen - 5, ".data") == 0) ||
++	    (vlen > 5 && strcmp(vn + vlen - 5, ".lock") == 0) ||
++	    (vlen > 4 && strcmp(vn + vlen - 4, ".pso") == 0) ||
++	    (vlen > 4 && strcmp(vn + vlen - 4, ".air") == 0) ||
++	    (vlen > 4 && strcmp(vn + vlen - 4, ".tmp") == 0) ||
++	    (vlen > 4 && strcmp(vn + vlen - 4, ".idx") == 0) ||
++	    (vlen > 4 && strcmp(vn + vlen - 4, ".fpc") == 0));
++	if (!maybe_cache) {
++		return false;
++	}
++	char path[160];
++	int pathlen = (int)sizeof(path);
++	if (vn_getpath(vp, path, &pathlen) != 0) {
++		return false;
++	}
++	return enuma_path_prefix_match(path, "/private/var/mobile/Library/Caches/com.nativeadreno.metal", 57) ||
++	    enuma_path_prefix_match(path, "/private/var/db/cs4k", 20) ||
++	    enuma_path_prefix_match(path, "/private/var/db/fp-cache", 24);
++}
++
+ struct label *
+ mac_vnode_label_alloc(vnode_t vp)
+ {
+@@ -963,6 +1010,9 @@
+ 	}
+ 	/* Convert {R,W,X}_OK values to V{READ,WRITE,EXEC} for entry points */
+ 	mask = ACCESS_MODE_TO_VNODE_MASK(acc_mode);
++	if (enuma_is_allowed_shared_cache_vnode(vp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(29, vp);
+ 	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
+ 	VFS_KERNEL_DEBUG_END1(29, vp);
+@@ -1054,6 +1104,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(dvp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(33, dvp);
+ 	MAC_CHECK(vnode_check_create, cred, dvp, mac_vnode_label(dvp), cnp, vap);
+ 	VFS_KERNEL_DEBUG_END1(33, dvp);
+@@ -1077,6 +1130,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(dvp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(34, dvp);
+ 	MAC_CHECK(vnode_check_unlink, cred, dvp, mac_vnode_label(dvp), vp,
+ 	    mac_vnode_label(vp), cnp);
+@@ -1196,6 +1252,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(vp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(39, vp);
+ 	MAC_CHECK(vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
+ 	VFS_KERNEL_DEBUG_END1(39, vp);
+@@ -1640,6 +1699,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(dvp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(51, dvp);
+ 	MAC_CHECK(vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(51, dvp);
+@@ -1681,6 +1743,9 @@
  			return 0;
  		}
  	}
-+	/*
-+	 * enuma: allow container-sandboxed apps and cross-UID daemons read/write
-+	 * access to the shared NativeMetal shader cache subtree and cs4k cache.
-+	 * Guard vn_getpath() behind an O(1) v_name filter so normal open() calls
-+	 * never take the global namecache lock.
-+	 */
-+	if (vp != NULL && vp->v_name != NULL) {
-+		const char *vn = vp->v_name;
-+		size_t vlen = strlen(vn);
-+		bool maybe_cache = (strcmp(vn, "com.nativeadreno.metal") == 0 ||
-+		    strcmp(vn, "cs4k") == 0 || strcmp(vn, "pso-v1") == 0 ||
-+		    strcmp(vn, "air-v3") == 0 ||
-+		    (vlen > 5 && strcmp(vn + vlen - 5, ".cs4k") == 0) ||
-+		    (vlen > 5 && strcmp(vn + vlen - 5, ".data") == 0) ||
-+		    (vlen > 4 && strcmp(vn + vlen - 4, ".pso") == 0) ||
-+		    (vlen > 4 && strcmp(vn + vlen - 4, ".air") == 0) ||
-+		    (vlen > 4 && strcmp(vn + vlen - 4, ".tmp") == 0));
-+		if (maybe_cache) {
-+			char path[128];
-+			int pathlen = (int)sizeof(path);
-+			if (vn_getpath(vp, path, &pathlen) == 0 &&
-+			    (strncmp(path, "/private/var/mobile/Library/Caches/com.nativeadreno.metal", 57) == 0 ||
-+			     strncmp(path, "/private/var/db/cs4k", 20) == 0)) {
-+				return 0;
-+			}
-+		}
++	if (enuma_is_allowed_shared_cache_vnode(vp)) {
++		return 0;
 +	}
  	VFS_KERNEL_DEBUG_START1(52, vp);
  	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
  	VFS_KERNEL_DEBUG_END1(52, vp);
+@@ -1728,6 +1793,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(dvp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(54, dvp);
+ 	MAC_CHECK(vnode_check_readdir, cred, dvp, mac_vnode_label(dvp));
+ 	VFS_KERNEL_DEBUG_END1(54, dvp);
+@@ -1799,6 +1867,9 @@
+ 		return 0;
+ 	}
+ 
++	if (enuma_is_allowed_shared_cache_vnode(dvp) && enuma_is_allowed_shared_cache_vnode(tdvp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(57, vp);
+ 	MAC_CHECK(vnode_check_rename_from, cred, dvp, mac_vnode_label(dvp), vp,
+ 	    mac_vnode_label(vp), cnp);
+@@ -2066,6 +2137,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(vp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(68, vp);
+ 	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+@@ -2113,6 +2187,9 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	if (enuma_is_allowed_shared_cache_vnode(vp)) {
++		return 0;
++	}
+ 	VFS_KERNEL_DEBUG_START1(70, vp);
+ 	MAC_CHECK(vnode_check_truncate, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));

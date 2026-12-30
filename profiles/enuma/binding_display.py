@@ -203,36 +203,7 @@ def transform_display_sources(native_src, enuma_src):
         'volatile uint32_t enuma_dpu_ubwc_diag[8] = {}; // [0]ready [1]decVer [2]ubwcFlips [3]uerrEvents [4]lastErr [5]mdss144 [6]ctrl2 [7]pred\n'
         'volatile uint32_t enuma_disp_rej_diag[8] = {}; // [0]cnt [1]reason [2]opt0 [3]surfW [4]surfH [5]srcW [6]srcH [7]dstW\n'
         'volatile uint32_t enuma_disp_last_diag[16] = {}; // [0..3]bytes[0..15] [4..6]masks [7..10]src [11..14]dst [15](sw<<16|sh|ubwc?0x80000000)\n'
-        'static bool gEnumaSnapLinearHold = false;\n'
-        'static uint32_t gEnumaSnapDpuqHits = 0u;\n'
-        'static IOMemoryDescriptor *gEnumaLinearMem[8] = {};\n'
-        'static uint32_t gEnumaLinearShownSlot = 0u;\n'
-        'static uint32_t gEnumaLinearFlipSeq = 0u;\n'
-        'void enuma_dpu_set_snap_linear_hold(bool hold) { __atomic_store_n(&gEnumaSnapLinearHold, hold, __ATOMIC_RELEASE); }\n'
-        'uint32_t enuma_dpu_get_snap_dpuq_hits(void) { return __atomic_load_n(&gEnumaSnapDpuqHits, __ATOMIC_ACQUIRE); }\n'
-        'uint32_t enuma_dpu_get_linear_flip_seq(void) { return __atomic_load_n(&gEnumaLinearFlipSeq, __ATOMIC_ACQUIRE); }\n'
-        'int enuma_dpu_snapshot_get_linear_pages(uint64_t *out_pas, uint32_t max_pages, uint32_t *out_count) {\n'
-        '    if (!out_pas || !max_pages || !out_count) return -1;\n'
-        '    const uint32_t s = __atomic_load_n(&gEnumaLinearShownSlot, __ATOMIC_ACQUIRE) & 7u;\n'
-        '    IOMemoryDescriptor *mem = __atomic_load_n(&gEnumaLinearMem[s], __ATOMIC_ACQUIRE);\n'
-        '    if (!mem) return -1;\n'
-        '    const IOByteCount len = mem->getLength();\n'
-        '    unsigned cnt = 0u;\n'
-        '    for (IOByteCount off = 0; off < len && cnt < max_pages;) {\n'
-        '        IOByteCount seg = 0;\n'
-        '        const addr64_t pa = mem->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);\n'
-        '        if (!pa || (pa & 0xfff) || !seg) return -1;\n'
-        '        for (IOByteCount at = 0; at < seg && off + at < len && cnt < max_pages; at += 4096) out_pas[cnt++] = pa + at;\n'
-        '        off += seg;\n'
-        '    }\n'
-        '    *out_count = cnt;\n'
-        '    return cnt ? 0 : -1;\n'
-        '}\n'
         'bool native_adreno_dpu_ubwc_ready(void) {\n'
-        '    if (__atomic_load_n(&gEnumaSnapLinearHold, __ATOMIC_ACQUIRE)) {\n'
-        '        __atomic_add_fetch(&gEnumaSnapDpuqHits, 1u, __ATOMIC_RELEASE);\n'
-        '        return false;\n'
-        '    }\n'
         '    return __atomic_load_n(&gEnumaDpuUbwcReady, __ATOMIC_ACQUIRE);\n'
         '}\n'
         'bool native_adreno_is_dpu_scanout_surface(uint64_t pa) {\n'
@@ -535,12 +506,6 @@ def transform_display_sources(native_src, enuma_src):
         "        if(&enuma_dpu_set_slot_ubwc!=nullptr) {\n"
         "            if(isUbwc && slot)enuma_dpu_set_slot_ubwc(iova,1u,slot->ubwcPixelOffset,slot->ubwcPixelPitch,slot->ubwcFlagPitch,slot->ubwcTotalBytes);\n"
         "            else enuma_dpu_set_slot_ubwc(iova,0u,0u,0u,0u,0u);\n"
-        "        }\n"
-        "        if(slot && slot->memory && iova>=0xc0000000u) {\n"
-        "            const uint32_t ls=((iova-0xc0000000u)/0x02000000u)&7u;\n"
-        "            __atomic_store_n(&gEnumaLinearMem[ls],slot->memory,__ATOMIC_RELEASE);\n"
-        "            __atomic_store_n(&gEnumaLinearShownSlot,ls,__ATOMIC_RELEASE);\n"
-        "            __atomic_add_fetch(&gEnumaLinearFlipSeq,1u,__ATOMIC_RELEASE);\n"
         "        }\n"
         "        if(isUbwc) {\n"
         "            const uint32_t pixIova=iova+slot->ubwcPixelOffset;\n"

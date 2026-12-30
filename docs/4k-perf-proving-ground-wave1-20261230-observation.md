@@ -15,7 +15,7 @@
     - ⑧/⑩ 评估记录：`external/display-legacy-20261208` 不含 `presentNotDue`/`timedPresent`（未做盲目改写）；UFS `gUfsWcMap` 仅用于 UTRD/UCD 环，非零拷贝回退全机 6 小时运行仅 `bounce=1`。
   - **Wave 1C（4 KiB 页突破与沙盒缓存基础）**：
     - ⑬b 新增 `patches/xnu/enuma-4k-kernel-stack-32k.patch`（`KERNEL_STACK_MULTIPLIER=2`，真 `32 KiB` 内核栈），一次性编译并稳定启动至桌面；
-    - ⑬a 新增 `package/compat/EnumaCs4kCache.h` 与主机单测 `test_cs4k_cache.c`，将 `ubc-object.py` 中 `CS_NATIVE4K_UNCACHED` 由 `32 MiB` 抬升至 `256 MiB` 并导出 `cs_native4k_cache_{hits,misses,writes}` 计数（完整盘持久化读写留待下阶段接线）；
+    - ⑬a 新增 `package/compat/EnumaCs4kCache.h` 与主机单测 `test_cs4k_cache.c` 并导出 `cs_native4k_cache_{hits,misses,writes}` 计数（`CS_NATIVE4K_UNCACHED` 曾短暂试探 `256 MiB`，因导致 52 个 subcache 退出 8 核并行已回退恢复为 **`32 MiB`**，完整盘持久化读写留待 Wave 2 接线）；
     - ④ 内核侧新增 `patches/xnu/enuma-sandbox-metal-cache.patch`（`security/mac_vfs.c` 精确放行 `/private/var/mobile/Library/Caches/com.nativeadreno.metal` 与 `/private/var/db/cs4k`）；`NativeMetal` 用户态 `mac-mini` 侧已定位 `capMB=384ULL`、`@0700`、`0600`（留待下一轮连同 `mmap`/异步编译池合入重编）。
   - **`#23` 工程同步收尾**：同步更新 `porting.toml`（`cellular` -> `device-verified`, `ULOG v2`, `28/28` C 单测, 40 位 commit SHA）、`README.md` 与 `scripts/tests/test_enuma_arkv_package.py`（全量 `unittest discover` 95 项 **0 failure / 0 error**）。
 
@@ -29,7 +29,7 @@
 | 桌面静置 GPU / 电流 / 温度 | `lvl=1 busy=0%`, `m_ma=0`, `T=34/33/27` | **`lvl=1 busy=0%`, `m_ma=0`, `T=39/34/28`** | 守住 `#57` 静置低功耗 |
 | `PROF_DDR`（动态 `MC0`/`SH0`） | 无 | **`boost_votes=4 active=0`** | 突发抬升、静置自动回落 |
 | `PROF_WIFI`（扫频节流） | 无 | **`scan_throttled=2 scan_air=1`** | 活跃期成功抑制背景扫描 |
-| `PROF_CS4K` | 无 | `bytes=3294543872 read_ticks=536572817 hash_ticks=70094734` | `CS_NATIVE4K_UNCACHED=256MiB` |
+| `PROF_CS4K` | 无 | `bytes=3294543872 read_ticks=536572817 hash_ticks=70094734` | 初版 `256 MiB` 试验（后已回退 `32 MiB`） |
 | `PROF_UFS` | `bounce=1`, `err=0`, `pk=31` | **`r=284895 w=6588 pk=31 bounce=1 err=0 sense=0x0`** | 31 槽满载零错 |
 | `AKS` / `GPU_REC` | `has_pw=0`, `GPU_REC n=0` | **`has_pw=0 locked=0 ACM miss=0`, `GPU_REC n=0`** | 无回归 |
 | `BM SpringBoard` / `FLIP_1` | — | `SpringBoard +26.6s`, `FLIP_1 +44.4s`, `FLIP_4 +45.6s` | `CS4K wall_ms=21035` |

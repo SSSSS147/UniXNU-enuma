@@ -454,7 +454,10 @@ static bool enuma_rpmh_send_ddr_vote(uint32_t mc0, uint32_t sh0, uint32_t acv, b
 }
 
 extern "C" int enuma_ddr_bw_set_level(uint32_t high) {
-    if (!g_ddr_mc0_addr || !g_ddr_sh0_addr || !g_ddr_acv_addr) return -19;
+    const uint32_t mc0 = __atomic_load_n(&g_ddr_mc0_addr, __ATOMIC_ACQUIRE);
+    const uint32_t sh0 = __atomic_load_n(&g_ddr_sh0_addr, __ATOMIC_ACQUIRE);
+    const uint32_t acv = __atomic_load_n(&g_ddr_acv_addr, __ATOMIC_ACQUIRE);
+    if (!mc0 || !sh0 || !acv || !g_ddr_bw_lock) return -19;
     static int dcvs_enabled = -1;
     int en = __atomic_load_n(&dcvs_enabled, __ATOMIC_RELAXED);
     if (en < 0) {
@@ -466,14 +469,12 @@ extern "C" int enuma_ddr_bw_set_level(uint32_t high) {
     if (!en) return 0;
     const uint32_t want = high ? 1u : 0u;
     if (__atomic_load_n(&enuma_ddr_boost_active, __ATOMIC_ACQUIRE) == want) return 0;
-    if (!g_ddr_bw_lock) g_ddr_bw_lock = IOLockAlloc();
-    if (!g_ddr_bw_lock) return -12;
     IOLockLock(g_ddr_bw_lock);
     int rc = 0;
     if (__atomic_load_n(&enuma_ddr_boost_active, __ATOMIC_RELAXED) != want) {
         unsigned id = 0u, polls = 0u;
         uint32_t status[3] = {0u, 0u, 0u};
-        if (enuma_rpmh_send_ddr_vote(g_ddr_mc0_addr, g_ddr_sh0_addr, g_ddr_acv_addr,
+        if (enuma_rpmh_send_ddr_vote(mc0, sh0, acv,
                                      want != 0u, &id, &polls, status)) {
             __atomic_store_n(&enuma_ddr_boost_active, want, __ATOMIC_RELEASE);
             __atomic_add_fetch(&enuma_ddr_boost_votes, 1u, __ATOMIC_RELAXED);
@@ -493,10 +494,11 @@ static void enuma_rpmh_vote_ddr(uint32_t mc0, uint32_t sh0, uint32_t acv) {
         printf("enuma gpu: ddr vote skipped (missing bcm mc0=%x sh0=%x acv=%x)\n", mc0, sh0, acv);
         return;
     }
-    g_ddr_mc0_addr = mc0;
-    g_ddr_sh0_addr = sh0;
-    g_ddr_acv_addr = acv;
     if (!g_ddr_bw_lock) g_ddr_bw_lock = IOLockAlloc();
+    if (!g_ddr_bw_lock) return;
+    __atomic_store_n(&g_ddr_mc0_addr, mc0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ddr_sh0_addr, sh0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ddr_acv_addr, acv, __ATOMIC_RELEASE);
     unsigned id = 0u, polls = 0u;
     uint32_t status[3] = {0u, 0u, 0u};
     if (enuma_rpmh_send_ddr_vote(mc0, sh0, acv, true, &id, &polls, status)) {

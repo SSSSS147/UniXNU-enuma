@@ -295,6 +295,11 @@ static void test_vfs_path_whitelist(void)
     assert(enuma_autotest_ls_path_allowed("/private/var/containers/Bundle/Application/UUID") == 1);
     assert(enuma_autotest_ls_path_allowed("/private/var/db") == 1);
     assert(enuma_autotest_ls_path_allowed("/private/var/db/diagnostics") == 1);
+    assert(enuma_autotest_ls_path_allowed("/private/var/db/cs4k") == 1);
+    assert(enuma_autotest_ls_path_allowed("/private/var/mobile/Library/Caches/com.nativeadreno.metal") == 1);
+    assert(enuma_autotest_ls_path_allowed("/private/var/mobile/Library/Caches/com.nativeadreno.metal/pso-v1") == 1);
+    assert(enuma_autotest_ls_path_allowed("/private/var/mobile/Library/Caches/com.nativeadreno.metal/air-v3") == 1);
+    assert(enuma_autotest_ls_path_allowed("/private/var/mobile/Library/Caches/com.nativeadreno.metal_evil") == 0);
 
     /* cat whitelist still rejects ls-only dirs */
     assert(enuma_autotest_path_allowed("/private/var/staged_system_apps") == 0);

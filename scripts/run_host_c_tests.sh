@@ -57,6 +57,7 @@ run_test test_ufs_queue package/storage/test_ufs_queue.c -Ipackage/storage
 run_test test_buttons package/touch/test_buttons.c -Ipackage/touch
 run_test test_nvt36523 package/touch/test_nvt36523.c package/touch/Nvt36523.c -Ipackage/touch
 run_test test_autotest package/usb/test_autotest.c package/usb/EnumaFrameTrace.c package/usb/EnumaAutotestCore.c -Ipackage/usb
+run_test test_ubwc_decode package/usb/test_ubwc_decode.c -Ipackage/usb
 run_test test_lasthang package/usb/test_lasthang.c -Ipackage/usb
 run_test test_dwc3 package/usb/tests/test_dwc3.c package/usb/Sm8250Dwc3.c -Ipackage/usb
 run_test test_venus package/video/test_venus.c package/video/EnumaVenusCore.c -Ipackage/video

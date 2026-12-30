@@ -24,6 +24,98 @@ def replace_once(text, old, new):
 
 
 def stage(text, diag_level=1):
+    # Always export lockless PROF_FP counters + configurable read-ahead cluster (enuma-ap-cluster=131072 default).
+    text = replace_once(
+        text,
+        "int apple_protect_pager_data_request_debug = 0;\n",
+        "int apple_protect_pager_data_request_debug = 0;\n"
+        "extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);\n"
+        "extern uint64_t mach_absolute_time(void);\n"
+        "extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);\n"
+        "volatile uint64_t enuma_fp_req_count = 0ULL;\n"
+        "volatile uint64_t enuma_fp_req_pages = 0ULL;\n"
+        "volatile uint64_t enuma_fp_cluster_pages = 0ULL;\n"
+        "volatile uint64_t enuma_fp_fault_us = 0ULL;\n"
+        "static uint32_t\n"
+        "enuma_ap_cluster_bytes(void)\n"
+        "{\n"
+        "\tstatic int cached = -1;\n"
+        "\tint val = __atomic_load_n(&cached, __ATOMIC_RELAXED);\n"
+        "\tif (__improbable(val < 0)) {\n"
+        "\t\tuint32_t arg = 131072u;\n"
+        "\t\t(void)PE_parse_boot_argn(\"enuma-ap-cluster\", &arg, sizeof(arg));\n"
+        "\t\tif (arg > 262144u) {\n"
+        "\t\t\targ = 262144u;\n"
+        "\t\t}\n"
+        "\t\targ &= ~(uint32_t)(PAGE_SIZE - 1u);\n"
+        "\t\tval = (int)arg;\n"
+        "\t\t__atomic_store_n(&cached, val, __ATOMIC_RELAXED);\n"
+        "\t}\n"
+        "\treturn (uint32_t)val;\n"
+        "}\n"
+        "static uint64_t enuma_ap_req_no = 0ULL;\n"
+        "static uint64_t enuma_ap_setup_no = 0ULL;\n")
+    text = replace_once(
+        text,
+        "\tfault_info.lo_offset += pager->backing_offset;\n"
+        "\tfault_info.hi_offset += pager->backing_offset;\n",
+        "\tfault_info.lo_offset += pager->backing_offset;\n"
+        "\tfault_info.hi_offset += pager->backing_offset;\n"
+        "\t__atomic_add_fetch(&enuma_fp_req_count, 1ULL, __ATOMIC_RELAXED);\n"
+        "\t__atomic_add_fetch(&enuma_fp_req_pages, (uint64_t)(length / PAGE_SIZE), __ATOMIC_RELAXED);\n"
+        "\t{\n"
+        "\t\tconst uint32_t cl_bytes = enuma_ap_cluster_bytes();\n"
+        "\t\tif (cl_bytes > PAGE_SIZE && offset >= pager->crypto_start && offset < pager->crypto_end) {\n"
+        "\t\t\tconst vm_object_offset_t req_start = pager->backing_offset + offset;\n"
+        "\t\t\tconst vm_object_offset_t crypt_hi = pager->backing_offset + pager->crypto_end;\n"
+        "\t\t\tconst vm_object_offset_t want_hi = req_start + (vm_object_offset_t)cl_bytes;\n"
+        "\t\t\tconst vm_object_offset_t cap_hi = (want_hi < crypt_hi) ? want_hi : crypt_hi;\n"
+        "\t\t\tif (cap_hi > fault_info.hi_offset) {\n"
+        "\t\t\t\tfault_info.hi_offset = cap_hi;\n"
+        "\t\t\t}\n"
+        "\t\t\tconst vm_object_size_t eff_cl = cap_hi - req_start;\n"
+        "\t\t\tif (eff_cl > PAGE_SIZE) {\n"
+        "\t\t\t\t__atomic_add_fetch(&enuma_fp_cluster_pages, (uint64_t)(eff_cl / PAGE_SIZE), __ATOMIC_RELAXED);\n"
+        "\t\t\t}\n"
+        "\t\t\tif (fault_info.cluster_size < (vm_size_t)cl_bytes) {\n"
+        "\t\t\t\tfault_info.cluster_size = (vm_size_t)cl_bytes;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n")
+    text = replace_once(
+        text,
+        "\t\tkr = vm_fault_page(src_top_object,\n"
+        "\t\t    pager->backing_offset + offset + cur_offset,\n"
+        "\t\t    VM_PROT_READ,\n"
+        "\t\t    FALSE,\n"
+        "\t\t    FALSE,                /* src_page not looked up */\n"
+        "\t\t    &prot,\n"
+        "\t\t    &src_page,\n"
+        "\t\t    &top_page,\n"
+        "\t\t    NULL,\n"
+        "\t\t    &error_code,\n"
+        "\t\t    FALSE,\n"
+        "\t\t    &fault_info);\n",
+        "\t\t{\n"
+        "\t\t\tuint64_t _ft0 = 0ULL, _ft1 = 0ULL;\n"
+        "\t\t\tabsolutetime_to_nanoseconds(mach_absolute_time(), &_ft0);\n"
+        "\t\t\tkr = vm_fault_page(src_top_object,\n"
+        "\t\t\t    pager->backing_offset + offset + cur_offset,\n"
+        "\t\t\t    VM_PROT_READ,\n"
+        "\t\t\t    FALSE,\n"
+        "\t\t\t    FALSE,                /* src_page not looked up */\n"
+        "\t\t\t    &prot,\n"
+        "\t\t\t    &src_page,\n"
+        "\t\t\t    &top_page,\n"
+        "\t\t\t    NULL,\n"
+        "\t\t\t    &error_code,\n"
+        "\t\t\t    FALSE,\n"
+        "\t\t\t    &fault_info);\n"
+        "\t\t\tabsolutetime_to_nanoseconds(mach_absolute_time(), &_ft1);\n"
+        "\t\t\tif (_ft1 > _ft0) {\n"
+        "\t\t\t\t__atomic_add_fetch(&enuma_fp_fault_us, (_ft1 - _ft0) / 1000ULL, __ATOMIC_RELAXED);\n"
+        "\t\t\t}\n"
+        "\t\t}\n")
     if diag_level == 0:
         return replace_once(text,
             "\t\tif (ret) {\n"
@@ -39,11 +131,6 @@ def stage(text, diag_level=1):
             "\t\t\t */\n"
             "\t\t\tretval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;\n"
             "\t\t}\n")
-    text = replace_once(text,
-        "int apple_protect_pager_data_request_debug = 0;\n",
-        "int apple_protect_pager_data_request_debug = 0;\n"
-        "static uint64_t enuma_ap_req_no = 0ULL;\n"
-        "static uint64_t enuma_ap_setup_no = 0ULL;\n")
     text = replace_once(text,
         "\tint                     ret;\n",
         "\tint                     ret;\n"

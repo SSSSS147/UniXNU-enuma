@@ -24,6 +24,7 @@ extern "C" {
 #include "EnumaRtcCore.h"
 #include "EnumaFrameTrace.h"
 #include "EnumaAutotestCore.h"
+#include "EnumaUbwcDecode.h"
 #include "EnumaLastHangCore.h"
 #include "EnumaCpuTraceCore.h"
 #include "../EnumaBootTiming.h"
@@ -71,6 +72,12 @@ extern "C" unsigned long cs_native4k_parallel_blobs __attribute__((weak_import))
 extern "C" unsigned long cs_native4k_cache_hits __attribute__((weak_import));
 extern "C" unsigned long cs_native4k_cache_misses __attribute__((weak_import));
 extern "C" unsigned long cs_native4k_cache_writes __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_req_count __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_req_pages __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_cluster_pages __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_fault_us __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_dec_pages __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_fp_dec_us __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_venus_civac_calls __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_venus_civac_bytes __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_venus_civac_us __attribute__((weak_import));
@@ -226,10 +233,6 @@ extern "C" int enuma_dpu_snapshot_get_ubwc_info(uint32_t *out_active,
                                                 uint32_t *out_pixel_pitch,
                                                 uint32_t *out_flag_pitch,
                                                 uint32_t *out_total_bytes) __attribute__((weak_import));
-extern "C" void enuma_dpu_set_snap_linear_hold(bool hold) __attribute__((weak_import));
-extern "C" uint32_t enuma_dpu_get_snap_dpuq_hits(void) __attribute__((weak_import));
-extern "C" uint32_t enuma_dpu_get_linear_flip_seq(void) __attribute__((weak_import));
-extern "C" int enuma_dpu_snapshot_get_linear_pages(uint64_t *out_pas, uint32_t max_pages, uint32_t *out_count) __attribute__((weak_import));
 extern "C" unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern "C" int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
@@ -1994,6 +1997,12 @@ static void handle_key_cmd(UsbCdcContext *c, const char *args)
 
 static char g_last_snap_dbg[160] = "SNAP_DBG none";
 
+static int snap_ubwc_read_adapter(void *ctx, uint64_t off, void *dst, size_t len)
+{
+    SnapPageReader *rdr = static_cast<SnapPageReader *>(ctx);
+    return (rdr && rdr->read_range(off, static_cast<uint8_t *>(dst), len)) ? 0 : -1;
+}
+
 static void handle_snap_cmd(UsbCdcContext *c, const char *args)
 {
     bool full = false;
@@ -2023,64 +2032,34 @@ static void handle_snap_cmd(UsbCdcContext *c, const char *args)
     if (&enuma_dpu_snapshot_get_ubwc_info != nullptr) {
         (void)enuma_dpu_snapshot_get_ubwc_info(&ubwc_active, &ubwc_poff, &ubwc_ppitch, &ubwc_fpitch, &ubwc_total);
     }
-    bool linear_hold_taken = false;
-    if (ubwc_active != 0u && &enuma_dpu_set_snap_linear_hold != nullptr) {
-        const uint32_t seq0 = (&enuma_dpu_get_linear_flip_seq != nullptr)
-            ? enuma_dpu_get_linear_flip_seq() : 0u;
-        const uint32_t hits0 = (&enuma_dpu_get_snap_dpuq_hits != nullptr)
-            ? enuma_dpu_get_snap_dpuq_hits() : 0u;
-        enuma_dpu_set_snap_linear_hold(true);
-        linear_hold_taken = true;
-        if (&enuma_dpu_get_linear_flip_seq != nullptr) {
-            bool woken = false;
-            for (uint32_t retry = 0u; retry < 35u; ++retry) {
-                IOSleep(20u);
-                const uint32_t cur_seq = enuma_dpu_get_linear_flip_seq();
-                const uint32_t cur_hits = (&enuma_dpu_get_snap_dpuq_hits != nullptr)
-                    ? enuma_dpu_get_snap_dpuq_hits() : (hits0 + 1u);
-                if (cur_seq > seq0 && cur_hits > hits0) break;
-                if (!woken && retry == 4u && &enuma_touch_inject_point != nullptr) {
-                    woken = true;
-                    (void)enuma_touch_inject_point(1, 1, 1);
-                    IOSleep(10u);
-                    (void)enuma_touch_inject_point(1, 1, 0);
-                }
-            }
-            // Wait briefly for the GPU UBWC->linear blit to retire to memory.
-            IOSleep(20u);
-        } else {
-            IOSleep(80u);
-        }
-        uint32_t lin_cnt = 0u;
-        if (&enuma_dpu_snapshot_get_linear_pages != nullptr) {
-            if (enuma_dpu_snapshot_get_linear_pages(g_snap_pas, 8192u, &lin_cnt) == 0 && lin_cnt > 0u) {
-                page_count = lin_cnt;
-            }
-        }
-        const uint32_t seq1 = (&enuma_dpu_get_linear_flip_seq != nullptr)
-            ? enuma_dpu_get_linear_flip_seq() : 0u;
-        const uint32_t hits1 = (&enuma_dpu_get_snap_dpuq_hits != nullptr)
-            ? enuma_dpu_get_snap_dpuq_hits() : 0u;
-        // Keep linear_hold_taken=true until SnapLinearGuard exits AFTER pixel copy completes!
-        snprintf(g_last_snap_dbg, sizeof(g_last_snap_dbg),
-                 "SNAP_DBG ubwc=%u seq=%u->%u dpuq_hits=%u->%u lin_cnt=%u w=%u h=%u stride=%u",
-                 ubwc_active, seq0, seq1, hits0, hits1, lin_cnt, w, h, stride);
-    } else {
-        snprintf(g_last_snap_dbg, sizeof(g_last_snap_dbg),
-                 "SNAP_DBG ubwc=%u w=%u h=%u stride=%u pages=%u",
-                 ubwc_active, w, h, stride, page_count);
-    }
-    struct SnapLinearGuard {
-        bool held;
-        ~SnapLinearGuard() {
-            if (held && &enuma_dpu_set_snap_linear_hold != nullptr) {
-                enuma_dpu_set_snap_linear_hold(false);
-            }
-        }
-    } snap_guard{linear_hold_taken};
+
+    // Pure read-only capture: NEVER alters native_adreno_dpu_ubwc_ready(), NEVER injects touch,
+    // and NEVER disturbs WindowServer's 3-slot UBWC swapchain.
     SnapPageReader rdr;
     rdr.init(g_snap_pas, page_count);
-    (void)ubwc_poff; (void)ubwc_ppitch; (void)ubwc_fpitch; (void)ubwc_total;
+    const uint64_t avail_bytes = static_cast<uint64_t>(page_count) * 4096ULL;
+    struct enuma_ubwc_geom ug = {};
+    ug.width = w;
+    ug.height = h;
+    ug.pixel_offset = ubwc_poff;
+    ug.pixel_pitch = ubwc_ppitch;
+    ug.flag_pitch = ubwc_fpitch;
+    ug.total_bytes = (ubwc_total != 0u && static_cast<uint64_t>(ubwc_total) <= avail_bytes)
+        ? ubwc_total
+        : static_cast<uint32_t>(avail_bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : avail_bytes);
+    ug.bank_mask = 0u;
+    ug.bank_shift = 0u;
+    const bool use_ubwc_ro = (ubwc_active != 0u) && (enuma_ubwc4_geom_valid(&ug) != 0);
+    struct enuma_ubwc_stats ust = {};
+
+    auto read_row_ro = [&](uint32_t y) -> bool {
+        if (use_ubwc_ro) {
+            return enuma_ubwc4_decode_row(&ug, y, snap_ubwc_read_adapter, &rdr,
+                                          g_snap_row_bgra, sizeof(g_snap_row_bgra), &ust) == 0;
+        }
+        const uint64_t row_off = static_cast<uint64_t>(y) * static_cast<uint64_t>(stride);
+        return rdr.read_range(row_off, g_snap_row_bgra, stride);
+    };
 
     if (!full) {
         const uint32_t out_w = w / 4u;
@@ -2095,14 +2074,14 @@ static void handle_snap_cmd(UsbCdcContext *c, const char *args)
         // Single-pass capture into static BSS preview buffer so live clock/animation
         // redraws can never cause a mid-frame CRC32 mismatch.
         for (uint32_t ry = 0u; ry < out_h; ++ry) {
-            const uint64_t row_off = static_cast<uint64_t>(ry * 4u) * static_cast<uint64_t>(stride);
-            if (!rdr.read_range(row_off, g_snap_row_bgra, stride)) {
+            if (!read_row_ro(ry * 4u)) {
                 rdr.release();
                 (void)tx_write_str(c, "ERR_SNAP_READ\n");
                 return;
             }
             const size_t px = enuma_autotest_downsample_bgra_to_rgb565_row(
-                g_snap_row_bgra, w, stride, &g_snap_preview_buf[ry * out_w], out_w);
+                g_snap_row_bgra, w, use_ubwc_ro ? (w * 4u) : stride,
+                &g_snap_preview_buf[ry * out_w], out_w);
             if (px != out_w) {
                 rdr.release();
                 (void)tx_write_str(c, "ERR_SNAP_DS\n");
@@ -2111,6 +2090,10 @@ static void handle_snap_cmd(UsbCdcContext *c, const char *args)
         }
         const uint8_t *payload_ptr = reinterpret_cast<const uint8_t *>(g_snap_preview_buf);
         const uint32_t crc = enuma_autotest_crc32(payload_ptr, payload_bytes);
+        snprintf(g_last_snap_dbg, sizeof(g_last_snap_dbg),
+                 "SNAP_DBG ubwc=%u ro=1 dec=%u w=%u h=%u poff=0x%x pp=%u fp=%u z=%u c=%u u=%u x=%u crc=0x%08x",
+                 ubwc_active, use_ubwc_ro ? 1u : 0u, w, h, ubwc_poff, ubwc_ppitch, ubwc_fpitch,
+                 ust.flags_zero + ust.flags_one, ust.flags_const, ust.flags_uncomp, ust.flags_comp, crc);
         struct enuma_snap_hdr hdr;
         uint8_t wire_hdr[32];
         enuma_autotest_snap_hdr_init(&hdr, out_w, out_h, out_stride,
@@ -2124,20 +2107,24 @@ static void handle_snap_cmd(UsbCdcContext *c, const char *args)
             }
         }
     } else {
-        const uint32_t payload_bytes = stride * h;
+        const uint32_t row_bytes = use_ubwc_ro ? (w * 4u) : stride;
+        const uint32_t payload_bytes = row_bytes * h;
         uint32_t crc = 0u;
         for (uint32_t y = 0u; y < h; ++y) {
-            const uint64_t row_off = static_cast<uint64_t>(y) * static_cast<uint64_t>(stride);
-            if (!rdr.read_range(row_off, g_snap_row_bgra, stride)) {
+            if (!read_row_ro(y)) {
                 rdr.release();
                 (void)tx_write_str(c, "ERR_SNAP_READ\n");
                 return;
             }
-            crc = enuma_autotest_crc32_update(crc, g_snap_row_bgra, stride);
+            crc = enuma_autotest_crc32_update(crc, g_snap_row_bgra, row_bytes);
         }
+        snprintf(g_last_snap_dbg, sizeof(g_last_snap_dbg),
+                 "SNAP_DBG ubwc=%u ro=1 dec=%u w=%u h=%u poff=0x%x pp=%u fp=%u z=%u c=%u u=%u x=%u crc=0x%08x",
+                 ubwc_active, use_ubwc_ro ? 1u : 0u, w, h, ubwc_poff, ubwc_ppitch, ubwc_fpitch,
+                 ust.flags_zero + ust.flags_one, ust.flags_const, ust.flags_uncomp, ust.flags_comp, crc);
         struct enuma_snap_hdr hdr;
         uint8_t wire_hdr[32];
-        enuma_autotest_snap_hdr_init(&hdr, w, h, stride,
+        enuma_autotest_snap_hdr_init(&hdr, w, h, row_bytes,
                                      ENUMA_SNAP_FMT_BGRA8888, payload_bytes, crc);
         enuma_autotest_snap_hdr_encode(&hdr, wire_hdr);
         if (tx_write_all(c, wire_hdr, sizeof(wire_hdr)) != 0) {
@@ -2146,12 +2133,11 @@ static void handle_snap_cmd(UsbCdcContext *c, const char *args)
         }
         bool full_ok = true;
         for (uint32_t y = 0u; y < h; ++y) {
-            const uint64_t row_off = static_cast<uint64_t>(y) * static_cast<uint64_t>(stride);
-            if (!rdr.read_range(row_off, g_snap_row_bgra, stride)) {
+            if (!read_row_ro(y)) {
                 full_ok = false;
                 break;
             }
-            if (tx_write_all(c, g_snap_row_bgra, stride) != 0) {
+            if (tx_write_all(c, g_snap_row_bgra, row_bytes) != 0) {
                 full_ok = false;
                 break;
             }
@@ -3979,13 +3965,22 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                  (&enuma_wifi_tx_frames != nullptr) ? __atomic_load_n(&enuma_wifi_tx_frames, __ATOMIC_RELAXED) : 0u);
         tx_enqueue_str(c, pline);
         snprintf(pline, sizeof(pline),
-                 "PROF_DDR boost_votes=%u active=%u\r\nPROF_UFS async_r=%u async_w=%u async_pk=%u bounce=%u\r\n=== END PROF ===\r\n",
+                 "PROF_DDR boost_votes=%u active=%u\r\nPROF_UFS async_r=%u async_w=%u async_pk=%u bounce=%u\r\n",
                  (&enuma_ddr_boost_votes != nullptr) ? __atomic_load_n(&enuma_ddr_boost_votes, __ATOMIC_RELAXED) : 0u,
                  (&enuma_ddr_boost_active != nullptr) ? __atomic_load_n(&enuma_ddr_boost_active, __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_async_reads != nullptr) ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_async_writes != nullptr) ? __atomic_load_n(&native_ufs_async_writes, __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_async_peak != nullptr) ? __atomic_load_n(&native_ufs_async_peak, __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_bounce_ops != nullptr) ? __atomic_load_n(&native_ufs_bounce_ops, __ATOMIC_RELAXED) : 0u);
+        tx_enqueue_str(c, pline);
+        snprintf(pline, sizeof(pline),
+                 "PROF_FP req=%llu req_pg=%llu cl_pg=%llu fault_us=%llu dec_pg=%llu dec_us=%llu\r\n=== END PROF ===\r\n",
+                 static_cast<unsigned long long>((&enuma_fp_req_count != nullptr) ? __atomic_load_n(&enuma_fp_req_count, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_fp_req_pages != nullptr) ? __atomic_load_n(&enuma_fp_req_pages, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_fp_cluster_pages != nullptr) ? __atomic_load_n(&enuma_fp_cluster_pages, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_fp_fault_us != nullptr) ? __atomic_load_n(&enuma_fp_fault_us, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_fp_dec_pages != nullptr) ? __atomic_load_n(&enuma_fp_dec_pages, __ATOMIC_RELAXED) : 0ULL),
+                 static_cast<unsigned long long>((&enuma_fp_dec_us != nullptr) ? __atomic_load_n(&enuma_fp_dec_us, __ATOMIC_RELAXED) : 0ULL));
         tx_enqueue_str(c, pline);
     } else if (strcmp(cmd, "help") == 0) {
         tx_enqueue_str(c, "commands: ping | status | batt | torch [0..1000] | bt | psci [0..4] | dpu | fps | fps-reset | gpu | wifi | bb | audio | audio-retry | audio-tone | orient <1..4|auto> | rtc | rtc-set <epoch> | tap | swipe | key | snap [preview|full] | ls | cat | klog | trace-start | trace-stop | trace-dump | fw-open | fw-hex | fw-close | temp | crash | fastboot | reboot-fastboot | reboot | help\r\n");

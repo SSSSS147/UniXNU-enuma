@@ -59,7 +59,7 @@ int proc_selfpid(void);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 void enuma_venus_dcache_sync(const void *va, uint32_t len) __attribute__((weak_import));
-void enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, uint64_t len) __attribute__((weak_import));
+int enuma_venus_dcache_sync_desc(void *iomem_desc, uint64_t offset, uint64_t len) __attribute__((weak_import));
 int enuma_venus_dcache_inv_probe_desc(void *iomem_desc, uint64_t y_bytes, uint64_t total_bytes) __attribute__((weak_import));
 int enuma_venus_fullsync_is_enabled(void) __attribute__((weak_import));
 int enuma_venus_desc_is_zero_frame(void *iomem_desc, uint64_t y_bytes, uint64_t total_bytes) __attribute__((weak_import));

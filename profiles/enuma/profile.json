@@ -187,7 +187,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "c6143aa432f1e6c8d94451b8f57191d765503e46059fa7c083c3708f4eb40110",
+          "sha256": "3118f0b86f412eb0573f9e82f1029ff8a8f70f8538362844e0aa62e7ef54d26f",
           "kind": "patched-source"
         },
         {
@@ -697,7 +697,7 @@
         },
         {
           "path": "package/fairplay/hakios_fairplay.c",
-          "sha256": "0b52bad068bd05c2cfa346e4ca50810d408e2d1f815c59d1048687253a085b6a",
+          "sha256": "67435038bf6facd64234cbd520d1811060a1dd1a825528b67f3a68a449c8209d",
           "kind": "source"
         },
         {
@@ -1984,7 +1984,9 @@
         "--headers",
         "{node:headers}",
         "--output",
-        "{out}/result"
+        "{out}/result",
+        "--diag-level",
+        "0"
       ],
       "inputs": [
         {
@@ -2043,7 +2045,7 @@
         {
           "path": "profiles/enuma/ubc-object.py",
           "kind": "source",
-          "sha256": "9d78bcd96b87dcedf6f35b16e20f6771a8d011aa9b3f5d50b6caa27d778042a2"
+          "sha256": "772b8872eff3f5a5c67e644346eb06687be1d0f10a872bd216ff62605526320c"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",
@@ -2932,7 +2934,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "c6143aa432f1e6c8d94451b8f57191d765503e46059fa7c083c3708f4eb40110",
+          "sha256": "3118f0b86f412eb0573f9e82f1029ff8a8f70f8538362844e0aa62e7ef54d26f",
           "kind": "patched-source"
         },
         {
@@ -3036,7 +3038,7 @@
         },
         {
           "path": "package/EnumaFirstBootPrefs.c",
-          "sha256": "517072c4d09f6f7ebe16042e53ffde12b830a86c24b5c0b6483bbb4687bec118",
+          "sha256": "a57309ca0a2b8a7271e53728580b0e0fd1dbe40d760152806f3548edf8772865",
           "kind": "source"
         }
       ],
@@ -3311,7 +3313,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "c6143aa432f1e6c8d94451b8f57191d765503e46059fa7c083c3708f4eb40110",
+          "sha256": "3118f0b86f412eb0573f9e82f1029ff8a8f70f8538362844e0aa62e7ef54d26f",
           "kind": "patched-source"
         },
         {
@@ -4914,7 +4916,7 @@
         {
           "path": "package/usb/EnumaAutotestCore.c",
           "kind": "source",
-          "sha256": "6d1dea3c19fbf636e84fc8f7e6e35c0a89c96b126f07935578e3cd0b559a3a32"
+          "sha256": "c7d36ce6c95059bedd21778261291709665a264340f79a5e517a48a415d26de6"
         },
         {
           "path": "package/usb/EnumaUsbCdc.cpp",

@@ -69,6 +69,8 @@ static uint64_t g_fp_dbg_attach = 0ULL;
 static uint64_t g_fp_dbg_page = 0ULL;
 static uint64_t g_fp_dbg_err = 0ULL;
 static uint64_t g_fp_dbg_reg = 0ULL;
+volatile uint64_t enuma_fp_dec_pages = 0ULL;
+volatile uint64_t enuma_fp_dec_us = 0ULL;
 static int g_fp_tramp4k_en = 1;
 static uint64_t g_fp_slot_wechat_gen[HAKIOS_FP_MAX_ENTRIES];
 static uint64_t g_fp_tramp_seen = 0ULL;
@@ -206,19 +208,23 @@ hakios_fp_page_decrypt(const void *src_vaddr, void *dst_vaddr,
 	uint64_t handle = (uint64_t)(uintptr_t)crypt_ops;
 	HakiosFpPageSnapshot snap;
 	uint64_t dcall = __atomic_fetch_add(&g_fp_dbg_page, 1ULL, __ATOMIC_ACQ_REL);
-	bool dbg_log = dcall < 48ULL;
+	bool dbg_log = dcall < 8ULL;
 	char einfo[128];
+	einfo[0] = '\0';
 
-	hakios_fp_dbg_entry(handle, einfo, sizeof(einfo));
 	lck_rw_lock_shared(&g_fp_rwlock);
+	if (dbg_log) {
+		hakios_fp_dbg_entry(handle, einfo, sizeof(einfo));
+	}
 	int32_t rc = hakios_fp_snapshot_page_unlocked(
 	    &g_fp_reg, handle, (uint64_t)src_offset, &snap);
+	if (!dbg_log && (rc != HAKIOS_FP_OK || rc == HAKIOS_FP_ERR_UNENCRYPTED) &&
+	    __atomic_fetch_add(&g_fp_dbg_err, 1ULL, __ATOMIC_RELAXED) < 32ULL) {
+		dbg_log = true;
+		hakios_fp_dbg_entry(handle, einfo, sizeof(einfo));
+	}
 	lck_rw_unlock_shared(&g_fp_rwlock);
 
-	if (!dbg_log && (rc != HAKIOS_FP_OK || rc == HAKIOS_FP_ERR_UNENCRYPTED) &&
-	    __atomic_fetch_add(&g_fp_dbg_err, 1ULL, __ATOMIC_RELAXED) < 64ULL) {
-		dbg_log = true;
-	}
 	if (dbg_log) {
 		printf("hakios-fp: dec#%llu h=0x%llx off=0x%llx snap=%d %s\n",
 		    (unsigned long long)dcall, (unsigned long long)handle,
@@ -236,8 +242,15 @@ hakios_fp_page_decrypt(const void *src_vaddr, void *dst_vaddr,
 		return KERN_MEMORY_ERROR;
 	}
 
+	uint64_t t0_ns = 0ULL, t1_ns = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t0_ns);
 	rc = hakios_fp_decrypt_page_with_snap_and_wipe(
 	    &snap, (const uint8_t *)src_vaddr, (uint8_t *)dst_vaddr, &g_fp_reg.stats);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t1_ns);
+	__atomic_add_fetch(&enuma_fp_dec_pages, 1ULL, __ATOMIC_RELAXED);
+	if (t1_ns > t0_ns) {
+		__atomic_add_fetch(&enuma_fp_dec_us, (t1_ns - t0_ns) / 1000ULL, __ATOMIC_RELAXED);
+	}
 	if (rc == HAKIOS_FP_OK) {
 		hakios_fp_maybe_patch_wechat(handle, dst_vaddr, src_offset);
 	}
