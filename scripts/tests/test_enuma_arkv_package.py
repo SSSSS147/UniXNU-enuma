@@ -92,14 +92,14 @@ class ArkvPackageTests(unittest.TestCase):
         self.assertNotIn("definition", nodes)
         self.assertIn({"node": "final-prelink", "kind": "generated"}, nodes["payload"]["inputs"])
         self.assertIn({"node": "payload", "kind": "generated"}, nodes["ramdisk"]["inputs"])
-        self.assertIn({"node": "ramdisk", "kind": "generated"}, nodes["bootimg"]["inputs"])
-        paths = [item["path"] for name in ("payload", "ramdisk", "bootimg")
+        self.assertIn({"node": "payload", "kind": "generated"}, nodes["bootimg"]["inputs"])
+        paths = [item["path"] for name in ("payload-base", "payload", "ramdisk", "bootimg")
                  for item in nodes[name]["inputs"] if "path" in item]
         self.assertIn("out/apple-inputs/data.ls-dirs-210g.dbr", paths)
         self.assertIn({"path": "profiles/enuma/adt-arkv.toml", "kind": "source"},
                       nodes["payload"]["inputs"])
         self.assertFalse(any(path.endswith(("boot.img", "payload.img")) for path in paths))
-        seed = next(item for item in nodes["payload"]["inputs"]
+        seed = next(item for item in nodes["payload-base"]["inputs"]
                     if item.get("path") == "out/apple-inputs/data.ls-dirs-210g.dbr")
         self.assertEqual(seed["kind"], "external")
         self.assertEqual(seed["origin"], "external-input")

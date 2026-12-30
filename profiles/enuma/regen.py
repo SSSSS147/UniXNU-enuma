@@ -19,6 +19,75 @@ TREE = ROOT / "tree"
 XNU = TREE / ".cache/xnu-work"
 SDK = TREE / ".cache/fakeroot"
 
+HEADER_OR_META_SUFFIXES = {
+    ".h", ".hpp", ".hh", ".hxx", ".defs", ".mig", ".inc", ".inl", ".ipp",
+    ".tcc", ".exports", ".config", ".master", ".def", ".modulemap",
+}
+PREPARED_SOURCE_TARGETS = ("bsd/kern/bsd_init.c", "iokit/Kernel/IOUserClient.cpp")
+
+
+def parse_patch_touched_files(patch_path):
+    """Return sorted relative paths touched by unified diff headers."""
+    touched = set()
+    for line in Path(patch_path).read_text(encoding="utf-8", errors="replace").splitlines():
+        if not (line.startswith("+++ ") or line.startswith("--- ")):
+            continue
+        raw = line[4:].split("\t", 1)[0].strip()
+        if not raw or raw == "/dev/null":
+            continue
+        if raw.startswith(("a/", "b/")):
+            raw = raw[2:]
+        touched.add(raw)
+    return sorted(touched)
+
+
+def is_header_or_meta_path(rel_path):
+    """Return True if a relative XNU path is a header or build-metadata file."""
+    rel = rel_path.replace("\\", "/")
+    name = os.path.basename(rel)
+    if rel.startswith(("config/", "makedefs/")):
+        return True
+    if name in ("Makefile", "files", "MASTER"):
+        return True
+    if name.startswith(("Makefile.", "MakeInc.", "files.", "MASTER.")):
+        return True
+    return Path(name).suffix.lower() in HEADER_OR_META_SUFFIXES
+
+
+def classify_device_xnu_patches(device_dir=DEVICE):
+    """Classify local device XNU patches from patches/xnu/{os-series,series}."""
+    device_dir = Path(device_dir)
+    all_patches = []
+    header_patches = []
+    prepared_patches = []
+    targets = set(PREPARED_SOURCE_TARGETS)
+    seen = set()
+    for series_name in ("os-series", "series"):
+        listing = device_dir / "patches/xnu" / series_name
+        if not listing.is_file():
+            continue
+        for line in listing.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("component:"):
+                continue
+            rel = f"patches/xnu/{line}"
+            if rel in seen:
+                continue
+            seen.add(rel)
+            patch_path = device_dir / rel
+            touched = parse_patch_touched_files(patch_path)
+            all_patches.append(rel)
+            if any(is_header_or_meta_path(p) for p in touched):
+                header_patches.append(rel)
+            if any(p in targets for p in touched):
+                prepared_patches.append(rel)
+    return {
+        "all": all_patches,
+        "headers": header_patches,
+        "prepared_sources": prepared_patches,
+    }
+
+
 def run(args, **kwargs):
     print("+", " ".join(map(str, args)), flush=True)
     subprocess.run(list(map(str, args)), check=True, **kwargs)
@@ -26,7 +95,7 @@ def run(args, **kwargs):
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
-def prepare():
+def prepare(headers_only=False):
     TREE.mkdir()
     shutil.copytree(BASE / "scripts", TREE / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
     (TREE / ".cache").mkdir()
@@ -39,15 +108,22 @@ def prepare():
     run(["git", "-C", XNU, "checkout", "--detach", revision])
     run(["/usr/bin/rsync", "-a", "--checksum", "--delete", "--exclude=/.git",
          str(source) + "/", str(XNU) + "/"])
+    device_series = DEVICE / "patches/xnu/series"
     series = [BASE / "profiles/arch/arm64/patches/xnu/series", SOC / "patches/xnu/series",
-              DEVICE / "patches/xnu/os-series", DEVICE / "patches/xnu/series"]
+              DEVICE / "patches/xnu/os-series", device_series]
     for source in series:
         for line in source.read_text().splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             path = BASE / "kits/XnuPrelink" / line.split("/", 1)[1] if line.startswith("component:XnuPrelink/") else source.parent / line
-            run(["git", "-C", XNU, "apply", path.resolve()])
+            if headers_only and source == device_series and not line.startswith("component:"):
+                meta_files = [p for p in parse_patch_touched_files(path) if is_header_or_meta_path(p)]
+                if not meta_files:
+                    continue
+                run(["git", "-C", XNU, "apply", *(f"--include={f}" for f in meta_files), path.resolve()])
+            else:
+                run(["git", "-C", XNU, "apply", path.resolve()])
     cache = OLD / ".cache/sources"
     restore = [("xnu-driverkit-10063.121.3.json", "iokit/DriverKit", ""),
                ("xnu-driverkit-crypto-10063.121.3.json", "iokit/DriverKit/crypto", ""),

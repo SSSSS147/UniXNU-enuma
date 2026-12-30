@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -217,7 +218,197 @@ def run_adt_gate(captured):
     )
 
 
-def payload_step(out, kernel, audit, random_file, random_sha256, diag_level=2):
+def _write_dynamic_payload_files(ctx, kernel, seed, stage, line):
+    from unixnu import devicetree, kernel as kernel_step, payload
+    from unixnu.util import run as unixnu_run
+
+    spec = ctx.board["payload"]
+    payloads = stage / "EFI/UniXNU/Payloads"
+    payloads.mkdir(parents=True, exist_ok=True)
+    kernel_out = payloads / "kernel.macho"
+    if spec.get("panic_screen") or spec.get("entry_probe_reset_delay"):
+        shutil.copyfile(kernel, kernel_out)
+        probe = (["--reset-delay", str(int(spec["entry_probe_reset_delay"]))]
+                 if spec.get("entry_probe_reset_delay") else ["--no-reset"])
+        screen = ["--panic-screen"] if spec.get("panic_screen") else []
+        if spec.get("entry_probe_reset_delay") and spec.get("entry_probe_reset_after"):
+            probe += [
+                "--reset-after", spec["entry_probe_reset_after"],
+                "--in", spec.get("entry_probe_reset_in", "_arm_init"),
+                "--occurrence", str(int(spec.get("entry_probe_reset_occurrence", 1))),
+            ]
+            if spec.get("entry_probe_reset_before"):
+                probe.append("--reset-before")
+        unixnu_run(
+            ["python3", ctx.tree / "scripts/patch-xnu-entry-probe.py", kernel_out, *screen, *probe],
+            cwd=ctx.tree,
+            env=dict(os.environ, UNIXNU_UEFI=str(ctx.uefi or "")),
+            log_file=ctx.logs / "payload-patch.log",
+        )
+        if b"_source_corecrypto14_bootstrap\0" in Path(kernel).read_bytes():
+            boot_args = " ".join([line, *spec.get("install", {}).get("confirm_args", [])])
+            unixnu_run(
+                ["python3", ctx.tree / "scripts/seal-source-crypto-kernel.py", kernel_out, "--kernel-args", boot_args],
+                cwd=ctx.tree,
+                env=dict(os.environ, **kernel_step.version_env({}, ctx)),
+                log_file=ctx.logs / "payload-seal.log",
+            )
+    else:
+        try:
+            os.link(kernel, kernel_out)
+        except OSError:
+            shutil.copyfile(kernel, kernel_out)
+
+    adt_out = payloads / "kernel.macho.adt"
+    calls = []
+
+    def urandom(size):
+        if size != 256 or calls:
+            raise ValueError("unexpected ADT random-seed request")
+        calls.append(size)
+        return seed
+
+    original = devicetree.os
+    devicetree.os = SimpleNamespace(urandom=urandom)
+    try:
+        adt = spec.get("adt", {})
+        chip_seed = getattr(ctx.args, "unique_chip_id", None) or os.environ.get("UNIXNU_UNIQUE_CHIP_ID")
+        data_present = SEED.is_file()
+        trust_present = OWNER_TRUST.is_file() or TRUST.is_file()
+        addon_present = GPU_ADDON.is_file()
+        if ctx.schema_version == 2:
+            dtb = devicetree.compile_hardware(ctx)
+            adt_bytes = devicetree.generate(
+                dtb, ctx.board, unique_chip_id=chip_seed,
+                data=data_present, trust=trust_present, addon=addon_present, root_policies=False,
+            )
+            adt_out.write_bytes(adt_bytes)
+        else:
+            command = [
+                "python3", ctx.tree / adt["tool"],
+                "--output", adt_out,
+                "--dram-size", str(spec["dram_size"]),
+            ]
+            for key, flag in (
+                ("owned_memory_size", "--owned-memory-size"),
+                ("root_match_volume_uuid", "--root-match-volume-uuid"),
+                ("chip_id", "--chip-id"),
+                ("cpu_regs", "--cpu-regs"),
+                ("psci_method", "--psci-method"),
+            ):
+                if adt.get(key) is not None:
+                    command += [flag, str(adt[key])]
+            if chip_seed:
+                command += ["--unique-chip-id", chip_seed]
+            if data_present:
+                command.append("--packed-data-ramdisk" if adt.get("packed_data_ramdisk") else "--data-ramdisk")
+            if trust_present:
+                command.append("--trust-cache")
+            if addon_present:
+                command.append("--gpu-addon")
+            if adt.get("ipad_identity"):
+                command.append("--ipad-identity")
+            if data_present and adt.get("persistent_data"):
+                command.append("--persistent-data")
+            for fixup in spec.get("text_fixups", []):
+                if not re.fullmatch(
+                    r"[A-Za-z0-9_.\-]{1,63},[0-9a-fA-F]{1,16},(?:[0-9a-fA-F]{2}){1,16},(?:[0-9a-fA-F]{2}){1,16}",
+                    fixup,
+                ) or len(fixup) >= 160:
+                    raise ValueError(f"malformed text fixup in board.toml [payload] text_fixups: {fixup}")
+                command += ["--text-fixup", fixup]
+            unixnu_run(
+                command,
+                cwd=ctx.tree,
+                env=dict(os.environ, UNIXNU_UEFI=str(ctx.uefi or "")),
+                log_file=ctx.logs / "payload-adt.log",
+            )
+            adt_bytes = adt_out.read_bytes()
+    finally:
+        devicetree.os = original
+    if ctx.schema_version == 2 and calls != [256]:
+        raise ValueError("ADT generator did not consume the declared random seed")
+
+    data_present = SEED.is_file()
+    initrd = 'initrd = "Payloads/scratch-data.img"\n' if data_present else ""
+    loader = "" if spec.get("loader", "firmware") == "firmware" else '[[driver]]\npath = "Payloads/DarwinBoot.efi"\n'
+    config = (
+        f'version = 1\n[boot]\ntimeout = {spec.get("timeout", 3)}\ndefault = "xnu"\n[kits]\nautoload = false\n{loader}'
+        f'[[entry]]\nid = "xnu"\ntitle = "{spec.get("title", "UniXNU")}"\ntype = "xnu"\npath = "Payloads/kernel.macho"\n{initrd}'
+        f'args = "{line}"\n'
+    )
+    install = spec.get("install")
+    if install:
+        titles, extra = install.get("confirm_titles", []), install.get("confirm_args", [])
+        if not install.get("confirm") or not titles or len(titles) != len(extra):
+            raise ValueError("board.toml [payload.install] needs confirm and equally long confirm_titles and confirm_args")
+        config += (
+            f'[[entry]]\nid = "install"\ntitle = {json.dumps(install.get("title", "Install and boot"))}\n'
+            f'confirm = {json.dumps(install["confirm"])}\nconfirm_titles = {json.dumps(titles)}\nconfirm_args = {json.dumps(extra)}\n'
+            f'type = "xnu"\npath = "Payloads/kernel.macho"\n{initrd}args = "{line}"\n'
+        )
+    config += (
+        '[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
+        '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
+    )
+    if spec.get("tools"):
+        config += '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n'
+    if "\n[ui]\n" not in config and not config.startswith("[ui]\n"):
+        config += "[ui]\nscale = 2\n"
+    toml_out = stage / "EFI/UniXNU/unixnu.toml"
+    toml_out.write_text(config)
+    for path in (stage, stage / "EFI", stage / "EFI/UniXNU", payloads, kernel_out, adt_out, toml_out):
+        os.utime(path, (payload.EPOCH, payload.EPOCH))
+    return kernel_out, adt_out, toml_out, adt_bytes
+
+
+def payload_base_step(out):
+    out.mkdir()
+    ctx = context(out, "payload", Path("/dev/null"))
+    from unixnu import payload
+
+    spec = ctx.board["payload"]
+    size_mib = int(spec.get("size_mib", 192))
+    label = spec.get("volume", "UNIXNU")[:11]
+    stage = out / "stage"
+    payloads = stage / "EFI/UniXNU/Payloads"
+    payloads.mkdir(parents=True)
+
+    trust_src = OWNER_TRUST if OWNER_TRUST.exists() else (TRUST if TRUST.exists() else None)
+    assets = {}
+    if trust_src is not None:
+        dst = payloads / "kernel.macho.trustcache"
+        shutil.copyfile(trust_src, dst)
+        assets["trust_cache_sha256"] = sha(dst)
+    if GPU_ADDON.exists():
+        dst = payloads / "kernel.macho.gpuaddon"
+        shutil.copyfile(GPU_ADDON, dst)
+        assets["gpu_addon_sha256"] = sha(dst)
+    if SEED.exists():
+        dst = payloads / "scratch-data.img"
+        shutil.copyfile(SEED, dst)
+        assets["data_ramdisk_sha256"] = sha(dst)
+
+    for path in [stage, *stage.rglob("*")]:
+        os.utime(path, (payload.EPOCH, payload.EPOCH))
+
+    base_content_bytes = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+    image = out / "payload-base.img"
+    payload.write_volume(stage, image, label, size_mib)
+    shutil.rmtree(stage)
+    report = {
+        "scope": "payload-base",
+        "size_mib": size_mib,
+        "volume": label,
+        "base_content_bytes": base_content_bytes,
+        "payload_base_sha256": sha(image),
+        "payload_base_bytes": image.stat().st_size,
+        **assets,
+    }
+    (out / "payload-base.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+def payload_step(out, kernel, audit, random_file, random_sha256, diag_level=2, base=None):
     seed = random_file.read_bytes()
     if len(seed) != 256 or hashlib.sha256(seed).hexdigest() != random_sha256:
         raise ValueError("ADT random seed does not match the declared input")
@@ -244,6 +435,65 @@ def payload_step(out, kernel, audit, random_file, random_sha256, diag_level=2):
             text_fixups.append(fixup)
     ctx.board["payload"]["text_fixups"] = text_fixups
     from unixnu import payload
+
+    if base is not None:
+        base_img, base_report_path = base
+        base_report = json.loads(base_report_path.read_text())
+        if base_report.get("scope") != "payload-base":
+            raise ValueError("payload-base report scope mismatch")
+        if base_img.stat().st_size != base_report["payload_base_bytes"]:
+            raise ValueError("payload-base image size mismatch")
+        line = payload.check_args(kernel_args)
+        payload.check_native_root(
+            kernel, kernel_args,
+            bool(ctx.board.get("adt", {}).get("defaults", {}).get("u32", {}).get("vmm-present")),
+        )
+        stage = out / "dyn"
+        kernel_out, adt_out, toml_out, adt_bytes = _write_dynamic_payload_files(
+            ctx, kernel, seed, stage, line
+        )
+        trust_src = OWNER_TRUST if OWNER_TRUST.exists() else (TRUST if TRUST.exists() else None)
+        trust_bytes = trust_src.read_bytes() if trust_src is not None else None
+        addon_bytes = GPU_ADDON.read_bytes() if GPU_ADDON.exists() else None
+        run_adt_gate({"adt": adt_bytes, "trust": trust_bytes, "gpu_addon": addon_bytes})
+
+        size_mib = int(base_report["size_mib"])
+        dynamic_bytes = kernel_out.stat().st_size + adt_out.stat().st_size + toml_out.stat().st_size
+        total_bytes = int(base_report["base_content_bytes"]) + dynamic_bytes
+        if total_bytes > size_mib * 1024 * 1024 * 0.95:
+            raise ValueError(
+                f"the payload files take {total_bytes >> 20} MiB; raise size_mib (now {size_mib}) in board.toml [payload]"
+            )
+        image = out / "payload.img"
+        shutil.copyfile(base_img, image)
+        env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
+        for src_path, dst_path in (
+            (kernel_out, "::/EFI/UniXNU/Payloads/kernel.macho"),
+            (adt_out, "::/EFI/UniXNU/Payloads/kernel.macho.adt"),
+            (toml_out, "::/EFI/UniXNU/unixnu.toml"),
+        ):
+            subprocess.run(
+                ["mcopy", "-o", "-m", "-i", str(image), str(src_path), dst_path],
+                env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+        data_report = {
+            "scope": "payload",
+            "kernel_sha256": sha(kernel),
+            "payload_kernel_sha256": sha(kernel_out),
+            "adt_sha256": hashlib.sha256(adt_bytes).hexdigest(),
+            "kernel_args": line,
+            "trust_cache_sha256": base_report.get("trust_cache_sha256"),
+            "gpu_addon_sha256": base_report.get("gpu_addon_sha256"),
+            "data_ramdisk_sha256": base_report.get("data_ramdisk_sha256"),
+            "payload_base_sha256": base_report["payload_base_sha256"],
+            "payload_sha256": sha(image),
+            "payload_bytes": image.stat().st_size,
+            "hardware_tested": False,
+        }
+        (out / "payload.json").write_text(json.dumps(data_report, indent=2) + "\n")
+        shutil.rmtree(stage)
+        return
+
     adt_bytes = build_seeded_payload(ctx, kernel, seed)
     run_adt_gate(adt_bytes)
     _, image, report = payload.paths(ctx)
@@ -252,18 +502,26 @@ def payload_step(out, kernel, audit, random_file, random_sha256, diag_level=2):
 
 
 def ramdisk_step(out, image, report):
-    if json.loads(report.read_text())["payload_sha256"] != sha(image):
+    meta = json.loads(report.read_text())
+    expected = meta.get("payload_sha256")
+    if expected is not None and expected != sha(image):
         raise ValueError("payload report SHA-256 mismatch")
     out.mkdir()
     ramdisk = out / "ramdisk.img"
-    shutil.copyfile(image, ramdisk)
+    try:
+        os.link(image, ramdisk)
+    except OSError:
+        shutil.copyfile(image, ramdisk)
+    digest = expected if expected is not None else sha(ramdisk)
     (out / "ramdisk.json").write_text(json.dumps(
-        {"scope": "payload-as-ramdisk", "sha256": sha(ramdisk), "bytes": ramdisk.stat().st_size}) + "\n")
+        {"scope": "payload-as-ramdisk", "sha256": digest, "bytes": ramdisk.stat().st_size}) + "\n")
 
 
 def bootimg_step(out, ramdisk, report):
-    if json.loads(report.read_text())["sha256"] != sha(ramdisk):
-        raise ValueError("ramdisk report SHA-256 mismatch")
+    meta = json.loads(report.read_text())
+    expected_bytes = meta.get("payload_bytes", meta.get("bytes"))
+    if expected_bytes is not None and ramdisk.stat().st_size != expected_bytes:
+        raise ValueError("ramdisk/payload size mismatch")
     out.mkdir()
     ctx = context(out, "bootimg", ramdisk)
     from unixnu import bootimg
@@ -275,10 +533,11 @@ def bootimg_step(out, ramdisk, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("payload", "ramdisk", "bootimg"))
+    parser.add_argument("step", choices=("payload-base", "payload", "ramdisk", "bootimg"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--prelink", type=Path, nargs=2)
     parser.add_argument("--audit", type=Path)
+    parser.add_argument("--base", type=Path, nargs=2)
     parser.add_argument("--input", type=Path, nargs=2)
     parser.add_argument("--adt-random-file", type=Path)
     parser.add_argument("--adt-random-sha256")
@@ -294,13 +553,15 @@ def main():
         GPU_ADDON = DEVICE / ".cache/firmware/adreno/gpuaddon.bin"
         OWNER_TRUST = DEVICE / ".cache/firmware/adreno/owner-trust.bundle"
     try:
-        if args.step == "payload":
+        if args.step == "payload-base":
+            payload_base_step(args.output)
+        elif args.step == "payload":
             if (args.prelink is None or args.input is not None
                     or args.adt_random_file is None or args.adt_random_sha256 is None):
                 parser.error("payload requires --prelink and a declared ADT random seed")
             payload_step(args.output, args.prelink[0], args.audit,
                          args.adt_random_file, args.adt_random_sha256,
-                         diag_level=args.diag_level)
+                         diag_level=args.diag_level, base=args.base)
         elif (args.input is None or args.prelink is not None or args.audit is not None
               or args.adt_random_file is not None or args.adt_random_sha256 is not None):
             parser.error(f"{args.step} requires --input")
@@ -308,7 +569,7 @@ def main():
             ramdisk_step(args.output, *args.input)
         else:
             bootimg_step(args.output, *args.input)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         parser.exit(1, str(exc) + "\n")
 
 

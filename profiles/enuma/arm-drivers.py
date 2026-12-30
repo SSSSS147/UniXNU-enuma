@@ -312,7 +312,7 @@ def build(headers_archive, xnu_archive, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, required=True)
-    parser.add_argument("--xnu", type=Path, nargs=3, required=True)
+    parser.add_argument("--xnu", type=Path, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     build(args.headers.resolve(), args.xnu[0].resolve(), args.output.resolve())

@@ -94,7 +94,11 @@ def setup(headers_archive, xnu, prelink, output):
     direct = load("enuma_direct", DEVICE / "profiles/enuma/direct-board.py")
     arm = load("enuma_arm", DEVICE / "profiles/enuma/arm-drivers.py")
     merge = load("enuma_merge", DEVICE / "profiles/enuma/merge-filelist.py")
-    merge.xnu_inputs(*xnu)
+    if len(xnu) == 2:
+        flags_mod = load("enuma_compile_flags", DEVICE / "profiles/enuma/xnu-compile-flags.py")
+        flags_mod.verify_flags_manifest(xnu[0], xnu[1])
+    else:
+        merge.xnu_inputs(*xnu)
     headers = output / "headers"
     core.unpack_headers(headers_archive, headers)
     with tarfile.open(xnu[0], "r:") as archive:
@@ -174,7 +178,7 @@ def write_audit_tar(output, group, names):
 def run_cli(group, builder_fn, *, require_prelink=False, description=None, argv=None):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--headers", type=Path, required=True)
-    parser.add_argument("--xnu", type=Path, nargs=3, required=True)
+    parser.add_argument("--xnu", type=Path, nargs="+", required=True)
     parser.add_argument("--prelink", type=Path, nargs=2, required=require_prelink)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--diag-level", type=int, choices=(0, 1, 2), default=2)

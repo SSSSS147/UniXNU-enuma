@@ -93,7 +93,7 @@ def build(output):
     regen.SDK = regen.TREE / ".cache/fakeroot"
     regen.OLD = DEVICE / "inputs/enuma-core-ext"
     regen.run = run
-    regen.prepare()
+    regen.prepare(headers_only=True)
     regen.generate()
     run(install_arguments(regen.TREE, regen.XNU), cwd=regen.TREE,
         env=install_environment(xnu, regen.TREE))

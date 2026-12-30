@@ -53,6 +53,13 @@ def build(args):
     args.output.mkdir()
     root = args.output.resolve() / "inputs"
     root.mkdir()
+    if args.compile_flags is not None:
+        flags_spec = importlib.util.spec_from_file_location(
+            "enuma_compile_flags", DEVICE / "profiles/enuma/xnu-compile-flags.py")
+        flags_mod = importlib.util.module_from_spec(flags_spec)
+        flags_spec.loader.exec_module(flags_mod)
+        flags_mod.verify_flags_manifest(args.compile_flags[0], args.compile_flags[1])
+        flags_mod.verify_compile_flags_match(args.xnu[0], args.compile_flags[0])
     filelist = bootstrap.stage(args.xnu, args.ordered, args.support, root)
     staged = bootstrap.stage_external(args, root, EXTERNAL_GROUPS)
     argv = command(staged, root, filelist)
@@ -83,6 +90,7 @@ def main():
                         ("mockfs", 5), ("verified", 2), ("board", 4), ("pmgr", 3),
                         ("display", 3), ("hid", 3), ("gpu", 2), ("board-drivers", 1)):
         parser.add_argument("--" + name, required=True, type=Path, nargs=count)
+    parser.add_argument("--compile-flags", type=Path, nargs=2)
     args = parser.parse_args()
     try:
         build(args)

@@ -93,7 +93,7 @@ def headers(output):
     regen.XNU = regen.TREE / ".cache/xnu-work"
     regen.SDK = regen.TREE / ".cache/fakeroot"
     regen.OLD = DEVICE / "inputs/enuma-core-ext"
-    regen.prepare()
+    regen.prepare(headers_only=True)
     regen.generate()
     objroot = regen.TREE / "build/xnu/ios-obj"
     for part in ("iokit", "bsd", "osfmk"):

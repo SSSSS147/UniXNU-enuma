@@ -28,13 +28,21 @@
 
 ## 2. Empirical Incremental Timing Results
 
-| Case | Description | Wall Time | Nodes Executed / Reused | `ccache` Stats |
-| --- | --- | --- | --- | --- |
-| Warmup | First build after enabling `ccache` matcher | `139s` | 10 executed / 59 reused | `0 / 101` (`0.00%`, populated) |
-| **Case ①** | 1-line comment in `patches/xnu/enuma-sandbox-metal-cache.patch` | `500s` | 67 executed / 2 reused | — |
-| **Case ②** | 1-line comment in `package/baseband/EnumaBasebandDriver.cpp` | **`73s`** (`-47.5%` vs warmup) | 6 executed / 63 reused | **`52 / 52` (`100.0%`, 51 direct + 1 preprocessed)** |
-| **Case ③** | `profiles/enuma/boot_args.json` only | **`60s`** (prior ~81–119s) | 3 executed (`payload`, `ramdisk`, `bootimg`) / 66 reused | — |
+| Case | Phase 0 (Orig) | Phase 1 (Patch Decouple) | **Phase 2 (P0 `payload-base` + P1 `xnu-compile-flags`)** |
+| --- | --- | --- | --- |
+| Warmup | — | `139s` (`10/69`, `ccache 0/101`) | — |
+| **Case ①** (1-line pure `.c` XNU patch) | `500s` (`67/69` exec) | `196s` (`20/69` exec, `-60.8%`) | **`169s` (`13/70` exec, `57` reused, `-66.2%` / `2.96×`)** |
+| **Case ②** (1-line `EnumaBasebandDriver.cpp`) | `139s` | `73s` (`6/69` exec, `ccache 52/52`) | **`68s` (`5/70` exec, `65` reused, `ccache 52/52 = 100.0%`)** |
+| **Case ③** (`boot_args.json` only) | `~81–119s` | `60s` (`3/69` exec) | **`56s` (`2/70` exec: `payload` + `bootimg`, `68` reused)** |
 
-### Key Finding from Case ①
-- Even with `os.utime()` + `-j16` inside `xnu-objects.py`, modifying any single file inside `patches/xnu/` still invalidates `headers` and `sdk-headers` because both nodes declare `patches/xnu` in their `inputs`. That cascades through `xnu-objects`, `bootstrap-*`, `board-drivers`, `final-*`, and `bootimg`.
-- Future follow-up (if further Case ① speedup is desired): split non-header `.c` patches out of `headers` / `sdk-headers` inputs.
+### Phase 2 Implementation Details
+- **P0 (`payload-base` + direct `bootimg` input)**:
+  - Added cacheable `payload-base` node in `profiles/enuma/package.py` / `build.py` / `profile.json` excluding `boot_args.json`, `adt-random.bin`, and `final-prelink`.
+  - `payload` copies `payload-base.img` once, generates only `kernel.macho`, `kernel.macho.adt` (fresh 256B `adt-random.bin` preserved), and `unixnu.toml`, runs full 6-check `scripts/validate_enuma_adt_gate.py`, checks FAT32 headroom, and updates those 3 files in-place via `mcopy -o -m -i` (`TZ=UTC`, `EPOCH=315532800`).
+  - `bootimg` consumes `{node:payload}` directly (bypassing redundant `ramdisk` copy); `ramdisk_step` prefers `os.link()`.
+  - *Honest bottleneck note*: Even with only 2 nodes (`payload`, `bootimg`) executing, Case ③ still spends **`56s`** (vs `<= 20s` goal) because `buildkit` caches/hashes/copies the `174 MiB` `payload.img` & `boot.img` across node boundaries and `/mnt/d` (9p) plus `mkbootimg` overhead.
+- **P1 (`xnu-compile-flags` + 6 decoupled nodes + fail-closed drift gate)**:
+  - Added `profiles/enuma/xnu-compile-flags.py` (depends only on the 7 header/meta patches, zero pure `.c` patches), invoking real `clang -MJ` to emit byte-identical `compile-records/*.json` for `IOPlatformExpert.cpo`, `kern_exec.o`, `vfs_conf.o`, and `bsd_init.o`.
+  - Switched `arm-drivers`, `mockfs`, `verified-root`, `direct-board`, `gpu-binding`, and `board-drivers` from `{node:xnu-objects}` to `{node:xnu-compile-flags}` (leaving `corecrypto`, `pthread-kernel`, `pmgr-binding`, `display-binding`, `hid-binding` untouched).
+  - Wired fail-closed `verify_compile_flags_match()` into `profiles/enuma/final-link.py` (`final-native`), aborting immediately on any compiler flag drift.
+  - Added `scripts/tests/test_enuma_phase2_incremental.py` (`3` unit tests) and extended `test_enuma_patch_classification.py` (`xnu-compile-flags` parity guard).

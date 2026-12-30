@@ -55,16 +55,21 @@ def prepare_profile(profile, directory, seed, diag_level=None):
     if metal_backend not in ("adreno", "native"):
         raise ValueError(f"Unsupported ENUMA_METAL_BACKEND={metal_backend!r}")
     node["command"].extend(["--metal-backend", metal_backend])
+    if "payload-base" in config["nodes"]:
+        config["nodes"]["payload-base"]["command"].extend(["--metal-backend", metal_backend])
     if metal_backend == "native":
-        for inp in node["inputs"]:
-            if inp.get("path") == ".cache/firmware/adreno/gpuaddon.bin":
-                p = DEVICE / ".cache/firmware/adreno/gpuaddon-nativemetal.bin"
-                inp["path"] = ".cache/firmware/adreno/gpuaddon-nativemetal.bin"
-                inp["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
-            elif inp.get("path") == ".cache/firmware/adreno/owner-trust.bundle":
-                p = DEVICE / ".cache/firmware/adreno/owner-trust-nativemetal.bundle"
-                inp["path"] = ".cache/firmware/adreno/owner-trust-nativemetal.bundle"
-                inp["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+        for target_name in ("payload", "payload-base"):
+            if target_name not in config["nodes"]:
+                continue
+            for inp in config["nodes"][target_name]["inputs"]:
+                if inp.get("path") == ".cache/firmware/adreno/gpuaddon.bin":
+                    p = DEVICE / ".cache/firmware/adreno/gpuaddon-nativemetal.bin"
+                    inp["path"] = ".cache/firmware/adreno/gpuaddon-nativemetal.bin"
+                    inp["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+                elif inp.get("path") == ".cache/firmware/adreno/owner-trust.bundle":
+                    p = DEVICE / ".cache/firmware/adreno/owner-trust-nativemetal.bundle"
+                    inp["path"] = ".cache/firmware/adreno/owner-trust-nativemetal.bundle"
+                    inp["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
     if diag_level is not None:
         for name in DIAG_LEVEL_NODES:
             if name in config["nodes"]:
