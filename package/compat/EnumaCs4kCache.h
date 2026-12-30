@@ -47,6 +47,32 @@ static inline int enuma_cs4k_cache_path(const uint8_t cdhash[20], char *out, siz
     return 0;
 }
 
+static inline int enuma_cs4k_cache_tmp_path(const uint8_t cdhash[20],
+                                            uint64_t seq,
+                                            char *out,
+                                            size_t out_cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    const char *prefix = ENUMA_CS4K_CACHE_DIR "/";
+    const size_t plen = strlen(prefix);
+    /* prefix + 40 hex cdhash + "." (1) + 16 hex seq + ".tmp" (4) + NUL (1) */
+    if (!cdhash || !out || out_cap < plen + 62u) {
+        return -1;
+    }
+    memcpy(out, prefix, plen);
+    size_t pos = plen;
+    for (size_t i = 0; i < 20u; ++i) {
+        out[pos++] = hex[(cdhash[i] >> 4) & 0xfu];
+        out[pos++] = hex[cdhash[i] & 0xfu];
+    }
+    out[pos++] = '.';
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        out[pos++] = hex[(seq >> (unsigned)shift) & 0xfu];
+    }
+    memcpy(out + pos, ".tmp", 5u);
+    return 0;
+}
+
 static inline int enuma_cs4k_hdr_valid(const struct enuma_cs4k_cache_hdr *hdr,
                                        uint32_t want_hash_type,
                                        uint32_t want_cs_size,

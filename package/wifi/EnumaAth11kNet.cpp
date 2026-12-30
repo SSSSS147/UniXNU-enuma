@@ -62,6 +62,7 @@ volatile uint32_t enuma_wifi_scan_throttled = 0u;
 volatile uint32_t enuma_wifi_scan_air = 0u;
 volatile uint32_t enuma_wifi_rx_frames = 0u;
 volatile uint32_t enuma_wifi_tx_frames = 0u;
+volatile uint64_t enuma_wifi_data_io_ns = 0ULL;
 }
 
 #define SIOCSA80211 0x802869c8UL
@@ -472,7 +473,12 @@ void flush_rx() {
         inc.bytes_in = bytes;
         const errno_t error = ifnet_input(gIf, packets, &inc);
         if (error) gRxErrors += count;
-        else gRxFrames += count;
+        else {
+            gRxFrames += count;
+            uint64_t dataNs = 0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &dataNs);
+            __atomic_store_n(&enuma_wifi_data_io_ns, dataNs, __ATOMIC_RELEASE);
+        }
     }
     if (gRxSpare) {
         free_rx_list(__atomic_exchange_n(&gRxSpareParked, gRxSpare, __ATOMIC_ACQ_REL));

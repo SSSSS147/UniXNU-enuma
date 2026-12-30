@@ -30,6 +30,7 @@
  *   - Read-only telemetry: sysctl hw.nx789j_fp_stats (non-secret counters only).
  */
 
+#include <kern/cpu_data.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/page_decrypt.h>
@@ -51,6 +52,8 @@
 #include <sys/systm.h>
 #include <sys/vnode.h>
 
+#define HAKIOS_FP_PREEMPT_DISABLE() disable_preemption()
+#define HAKIOS_FP_PREEMPT_ENABLE()  enable_preemption()
 #include "HakiosFairPlayCore.h"
 #include "EnumaWeChatTramp4k.h"
 
@@ -549,6 +552,21 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_fp_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
  * Boot Initialization Entry Point (called from redwood_input_init)
  * ============================================================================ */
 
+#if defined(__aarch64__) || defined(__arm64__)
+extern void hakios_fp_aes128_cbc_decrypt_hw(
+    const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
+    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len);
+
+static void
+hakios_fp_aes128_cbc_decrypt_hw_nopreempt(
+    const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
+    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len)
+{
+	hakios_fp_aes128_cbc_decrypt_hw_chunked(
+	    hakios_fp_aes128_cbc_decrypt_hw, rk, iv, in, out, len);
+}
+#endif
+
 void
 hakios_fairplay_init(void)
 {
@@ -558,9 +576,6 @@ hakios_fairplay_init(void)
 
 #if defined(__aarch64__) || defined(__arm64__)
 	{
-		extern void hakios_fp_aes128_cbc_decrypt_hw(
-		    const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
-		    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len);
 		uint32_t hwaes_arg = 1u;
 		(void)PE_parse_boot_argn("enuma-fp-hwaes", &hwaes_arg, sizeof(hwaes_arg));
 		if (hwaes_arg != 0u) {
@@ -582,13 +597,13 @@ hakios_fairplay_init(void)
 			hakios_fp_aes128_expand_key(k_key, rk);
 			g_hakios_fp_aes_hw_fn = NULL;
 			(void)hakios_fp_aes128_cbc_decrypt_rk(rk, k_iv, ct, sw_out, sizeof(ct));
-			hakios_fp_aes128_cbc_decrypt_hw(rk, k_iv, ct, hw_out, sizeof(ct));
+			hakios_fp_aes128_cbc_decrypt_hw_nopreempt(rk, k_iv, ct, hw_out, sizeof(ct));
 			if (memcmp(sw_out, hw_out, sizeof(ct)) == 0) {
 				memcpy(hw_out, ct, sizeof(ct));
-				hakios_fp_aes128_cbc_decrypt_hw(rk, k_iv, hw_out, hw_out, sizeof(hw_out));
+				hakios_fp_aes128_cbc_decrypt_hw_nopreempt(rk, k_iv, hw_out, hw_out, sizeof(hw_out));
 			}
 			if (memcmp(sw_out, hw_out, sizeof(ct)) == 0) {
-				g_hakios_fp_aes_hw_fn = hakios_fp_aes128_cbc_decrypt_hw;
+				g_hakios_fp_aes_hw_fn = hakios_fp_aes128_cbc_decrypt_hw_nopreempt;
 				printf("hakios-fp: hw-aes=1 (self-test PASS)\n");
 			} else {
 				printf("hakios-fp: hw-aes=0 (self-test MISMATCH, fallback SW)\n");

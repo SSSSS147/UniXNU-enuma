@@ -254,6 +254,39 @@ static void test_cluster_util_and_qexp_window(void)
     printf("PASS: test_cluster_util_and_qexp_window\n");
 }
 
+static void test_bright_idle_block_mask(void)
+{
+    /* All clear -> 0, gate allows drop */
+    uint32_t m = enuma_bright_idle_block_mask(
+        true, false, false, false, false, false, true,
+        100u, 100u, 50u, 0u, true, false, false);
+    assert(m == 0u);
+    assert((m & ENUMA_IDLE_BLK_GATE_MASK) == 0u);
+
+    /* Individual gate bits */
+    assert(enuma_bright_idle_block_mask(false, false, false, false, false, false, true, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_NOT_UI_READY);
+    assert(enuma_bright_idle_block_mask(true, true, false, false, false, false, true, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_BOOT_BOOST);
+    assert(enuma_bright_idle_block_mask(true, false, true, false, false, false, true, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_TOUCH_BOOST);
+    assert(enuma_bright_idle_block_mask(true, false, false, true, false, false, true, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_MISS_BOOST);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, true, false, true, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_FRAME_FLOOR);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, true, true, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_WIFI_ACTIVE);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, false, false, 0u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_DISABLED);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, false, true, 250u, 0u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_MAX_UTIL);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, false, true, 0u, 350u, 0u, 0u, true, false, false) == ENUMA_IDLE_BLK_U1_UTIL);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, false, true, 0u, 0u, 250u, 0u, true, false, false) == ENUMA_IDLE_BLK_U2_UTIL);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, false, true, 0u, 0u, 0u, 1u, true, false, false) == ENUMA_IDLE_BLK_GPU_INFLIGHT);
+    assert(enuma_bright_idle_block_mask(true, false, false, false, false, false, true, 0u, 0u, 0u, 0u, false, false, false) == ENUMA_IDLE_BLK_ACTIVITY);
+
+    /* Diagnostic-only bits do not block gate mask on their own */
+    m = enuma_bright_idle_block_mask(
+        true, false, false, false, false, false, true,
+        0u, 0u, 0u, 0u, true, true, true);
+    assert(m == (ENUMA_IDLE_BLK_QEXP_BOOST | ENUMA_IDLE_BLK_LAUNCH_BOOST));
+    assert((m & ENUMA_IDLE_BLK_GATE_MASK) == 0u);
+
+    printf("PASS: test_bright_idle_block_mask\n");
+}
+
 int main(void)
 {
     test_dual_gate_and_panel_dark();
@@ -264,6 +297,7 @@ int main(void)
     test_heavy_framing_and_conn_tg();
     test_ddr_bw_hold();
     test_cluster_util_and_qexp_window();
+    test_bright_idle_block_mask();
     printf("ALL SCHED POLICY TESTS PASS\n");
     return 0;
 }

@@ -1,9 +1,80 @@
 /* SPDX-License-Identifier: MIT */
+static int g_preempt_depth = 0;
+static int g_preempt_disables = 0;
+static int g_preempt_enables = 0;
+#define HAKIOS_FP_PREEMPT_DISABLE() do { ++g_preempt_depth; ++g_preempt_disables; } while (0)
+#define HAKIOS_FP_PREEMPT_ENABLE()  do { --g_preempt_depth; ++g_preempt_enables; } while (0)
 #include "HakiosFairPlayCore.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+static void mock_hw_cbc(const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
+    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len)
+{
+	assert(g_preempt_depth == 1);
+	assert(len > 0u && len <= HAKIOS_FP_PAGE_SIZE && (len & 15u) == 0u);
+	uint8_t chain[16];
+	uint8_t next_chain[16];
+	uint8_t dec[16];
+	if (iv != NULL) {
+		memcpy(chain, iv, 16u);
+	} else {
+		memset(chain, 0, sizeof(chain));
+	}
+	for (size_t off = 0u; off < len; off += 16u) {
+		memcpy(next_chain, in + off, 16u);
+		hakios_fp_aes128_decrypt_block_rk(rk, next_chain, dec);
+		for (unsigned i = 0u; i < 16u; ++i) {
+			out[off + i] = (uint8_t)(dec[i] ^ chain[i]);
+		}
+		memcpy(chain, next_chain, 16u);
+	}
+}
+
+static void test_preempt_guarded_chunked_hw(void)
+{
+	static const uint8_t key[16] = {
+		0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+		0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+	};
+	static const uint8_t iv[16] = {
+		0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11,
+		0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
+	};
+	enum { kLen = 2u * HAKIOS_FP_PAGE_SIZE + 64u };
+	uint8_t rk[HAKIOS_FP_AES128_RK_BYTES];
+	uint8_t ct[kLen];
+	uint8_t sw_out[kLen];
+	uint8_t hw_out[kLen];
+	for (size_t i = 0; i < kLen; ++i) {
+		ct[i] = (uint8_t)((i * 29u + 5u) & 0xffu);
+	}
+	hakios_fp_aes128_expand_key(key, rk);
+	g_hakios_fp_aes_hw_fn = NULL;
+	assert(hakios_fp_aes128_cbc_decrypt_rk(rk, iv, ct, sw_out, kLen) == HAKIOS_FP_OK);
+
+	/* Disjoint multi-chunk */
+	g_preempt_depth = g_preempt_disables = g_preempt_enables = 0;
+	hakios_fp_aes128_cbc_decrypt_hw_chunked(mock_hw_cbc, rk, iv, ct, hw_out, kLen);
+	assert(g_preempt_depth == 0 && g_preempt_disables == 3 && g_preempt_enables == 3);
+	assert(memcmp(sw_out, hw_out, kLen) == 0);
+
+	/* In-place multi-chunk */
+	memcpy(hw_out, ct, kLen);
+	g_preempt_depth = g_preempt_disables = g_preempt_enables = 0;
+	hakios_fp_aes128_cbc_decrypt_hw_chunked(mock_hw_cbc, rk, iv, hw_out, hw_out, kLen);
+	assert(g_preempt_depth == 0 && g_preempt_disables == 3 && g_preempt_enables == 3);
+	assert(memcmp(sw_out, hw_out, kLen) == 0);
+
+	/* NULL IV multi-chunk */
+	assert(hakios_fp_aes128_cbc_decrypt_rk(rk, NULL, ct, sw_out, kLen) == HAKIOS_FP_OK);
+	g_preempt_depth = g_preempt_disables = g_preempt_enables = 0;
+	hakios_fp_aes128_cbc_decrypt_hw_chunked(mock_hw_cbc, rk, NULL, ct, hw_out, kLen);
+	assert(g_preempt_depth == 0 && g_preempt_disables == 3 && g_preempt_enables == 3);
+	assert(memcmp(sw_out, hw_out, kLen) == 0);
+}
 
 static void test_fips197_ecb(void)
 {
@@ -80,6 +151,7 @@ int main(void)
 {
 	test_fips197_ecb();
 	test_cbc_4k_roundtrip_and_hook();
+	test_preempt_guarded_chunked_hw();
 	printf("PASS test_fairplay_aes\n");
 	return 0;
 }

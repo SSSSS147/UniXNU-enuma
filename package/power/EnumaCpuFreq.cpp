@@ -29,6 +29,9 @@ extern "C" volatile uint64_t enuma_sched_compute_burst_ns = 0ULL;
 extern "C" volatile uint64_t enuma_sched_touch_boost_until_ns = 0ULL;
 extern "C" volatile uint64_t enuma_wi_overrun_until_ns = 0ULL;
 extern "C" volatile uint32_t enuma_wi_overruns = 0u;
+extern "C" volatile uint32_t enuma_bright_idle_blk_mask = 0u;
+extern "C" volatile uint32_t enuma_bright_idle_drop_now = 0u;
+extern "C" volatile uint32_t enuma_cpufreq_util_diag[4] = {};
 extern "C" void enuma_cpufreq_kick(void);
 extern "C" void enuma_gpu_dcvs_kick(void) __attribute__((weak_import));
 extern "C" int enuma_ddr_bw_set_level(uint32_t high) __attribute__((weak_import));
@@ -119,6 +122,7 @@ extern "C" volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_impor
 extern "C" volatile uint64_t enuma_last_touch_ns;
 extern "C" volatile uint64_t enuma_last_frame_miss_ns __attribute__((weak_import));
 extern "C" volatile uint64_t enuma_wifi_last_io_ns __attribute__((weak_import));
+extern "C" volatile uint64_t enuma_wifi_data_io_ns __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ufs_gate_diag[6] __attribute__((weak_import));
 extern "C" volatile uint64_t native_data_io_reads __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_async_reads __attribute__((weak_import));
@@ -600,8 +604,9 @@ static void cpufreq_worker(void *, wait_result_t)
         }
 
         const uint64_t last_activity_ns = (last_touch_ns > last_frame_ns) ? last_touch_ns : last_frame_ns;
-        const uint64_t last_wifi_io_ns = (&enuma_wifi_last_io_ns)
-            ? __atomic_load_n(&enuma_wifi_last_io_ns, __ATOMIC_ACQUIRE) : 0ULL;
+        const uint64_t last_wifi_io_ns = (&enuma_wifi_data_io_ns)
+            ? __atomic_load_n(&enuma_wifi_data_io_ns, __ATOMIC_ACQUIRE)
+            : ((&enuma_wifi_last_io_ns) ? __atomic_load_n(&enuma_wifi_last_io_ns, __ATOMIC_ACQUIRE) : 0ULL);
         const bool wifi_active = (last_wifi_io_ns != 0ULL) &&
                                  (now_ns <= last_wifi_io_ns || (now_ns - last_wifi_io_ns) <= 500ULL * 1000000ULL);
         const bool qexp_heavy = (max_util_pm >= 700u || u1_pm >= 800u || u2_pm >= 800u);
@@ -609,11 +614,21 @@ static void cpufreq_worker(void *, wait_result_t)
             __atomic_load_n(&enuma_sched_panel_dark, __ATOMIC_ACQUIRE) == 0u) {
             s_qexp_boost_until_ns = now_ns + 250ULL * 1000000ULL;
         }
-        const bool bright_idle_drop = ui_ready && !boot_boost && !touch_boost && !miss_boost &&
-                                      !frame_floor && !wifi_active && (idle_drop_ms > 0u) &&
-                                      (max_util_pm < 250u) && (u1_pm < 350u) && (u2_pm < 250u) &&
-                                      (__atomic_load_n(&native_adreno_metal_diag.inflight, __ATOMIC_RELAXED) == 0u) &&
-                                      (last_activity_ns == 0ULL || (now_ns > last_activity_ns && (now_ns - last_activity_ns) >= idle_drop_ns));
+        const bool qexp_boost_now = (s_qexp_boost_until_ns != 0ULL && now_ns < s_qexp_boost_until_ns);
+        const uint32_t gpu_inflight_now = __atomic_load_n(&native_adreno_metal_diag.inflight, __ATOMIC_RELAXED);
+        const bool activity_idle_ok = (last_activity_ns == 0ULL ||
+                                       (now_ns > last_activity_ns && (now_ns - last_activity_ns) >= idle_drop_ns));
+        const uint32_t idle_blk_mask = enuma_bright_idle_block_mask(
+            ui_ready, boot_boost, touch_boost, miss_boost, frame_floor, wifi_active,
+            (idle_drop_ms > 0u), max_util_pm, u1_pm, u2_pm, gpu_inflight_now,
+            activity_idle_ok, qexp_boost_now, launch_boost);
+        const bool bright_idle_drop = ((idle_blk_mask & ENUMA_IDLE_BLK_GATE_MASK) == 0u);
+        __atomic_store_n(&enuma_bright_idle_blk_mask, idle_blk_mask, __ATOMIC_RELAXED);
+        __atomic_store_n(&enuma_bright_idle_drop_now, bright_idle_drop ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&enuma_cpufreq_util_diag[0], u0_pm, __ATOMIC_RELAXED);
+        __atomic_store_n(&enuma_cpufreq_util_diag[1], u1_pm, __ATOMIC_RELAXED);
+        __atomic_store_n(&enuma_cpufreq_util_diag[2], u2_pm, __ATOMIC_RELAXED);
+        __atomic_store_n(&enuma_cpufreq_util_diag[3], max_util_pm, __ATOMIC_RELAXED);
         /* Dynamic LPDDR5/LLCC (MC0/SH0) 960 ms burst hold: raise during interactive/GPU/launch/compute bursts,
          * drop to low-power tier when screen is off or desktop is bright-idle. */
         if (&enuma_ddr_bw_set_level != nullptr) {

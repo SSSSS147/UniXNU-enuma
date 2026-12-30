@@ -17,6 +17,13 @@ int main(void)
     assert(enuma_cs4k_cache_path(cd, path, sizeof(path)) == 0);
     assert(strcmp(path, "/private/var/db/cs4k/a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3.cs4k") == 0);
 
+    char tmp1[128], tmp2[128];
+    assert(enuma_cs4k_cache_tmp_path(cd, 0x1234ULL, tmp1, 20u) == -1);
+    assert(enuma_cs4k_cache_tmp_path(cd, 0x1234ULL, tmp1, sizeof(tmp1)) == 0);
+    assert(enuma_cs4k_cache_tmp_path(cd, 0x1235ULL, tmp2, sizeof(tmp2)) == 0);
+    assert(strcmp(tmp1, "/private/var/db/cs4k/a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3.0000000000001234.tmp") == 0);
+    assert(strcmp(tmp1, tmp2) != 0);
+
     struct enuma_cs4k_cache_hdr h;
     memset(&h, 0, sizeof(h));
     h.magic = ENUMA_CS4K_CACHE_MAGIC;

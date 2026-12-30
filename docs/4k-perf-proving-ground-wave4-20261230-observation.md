@@ -28,7 +28,7 @@
 3. **沙盒共享缓存 `setmode` 放行**：
    - `patches/xnu/enuma-sandbox-metal-cache.patch` 在 `security/mac_vfs.c` 补齐 `mac_vnode_check_setmode` 白名单放行，消除 `.nmpso`/`.nmir3`/`.tmp` 的 `file-write-mode` 拒绝刷屏，并追加 `NativeAdrenoMetalV2-msl-modules`、`NativeAdrenoMetalV2-msl-cache`、`.nm_probe` 目录/探针前缀。
 
-## 三、Wave 1 → Wave 2 → Wave 3 → Wave 4 实机量化对比（`enuma`, `d0fd0840`, `COM4`）
+## 三、Wave 1 → Wave 2 → Wave 3 → Wave 4 实机量化对比（`enuma`, `<enuma-serial>`, `COM4`）
 
 | 指标 | Wave 1 | Wave 2 | Wave 3 | Wave 4 (v1) | Wave 4 (v2 收紧空闲门限) |
 | --- | ---: | ---: | ---: | ---: | ---: |

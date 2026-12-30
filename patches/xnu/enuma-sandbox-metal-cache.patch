@@ -1,7 +1,7 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -170,6 +170,74 @@
+@@ -170,6 +170,90 @@
  	});
  }
  
@@ -28,6 +28,18 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	return true;
 +}
 +
++static bool
++enuma_is_clang_pcm_name(const char *vn, size_t vlen)
++{
++	return strcmp(vn, "modules.timestamp") == 0 ||
++	    (vlen >= 20u && strncmp(vn, "monolithic_metal.pcm", 20u) == 0) ||
++	    (vlen > 4u && strcmp(vn + vlen - 4u, ".pcm") == 0) ||
++	    (vlen > 8u && strcmp(vn + vlen - 8u, ".pcm.tmp") == 0) ||
++	    (vlen > 10u && strcmp(vn + vlen - 10u, ".timestamp") == 0) ||
++	    strnstr(vn, ".pcm.lock", vlen) != NULL ||
++	    strnstr(vn, ".idx.lock", vlen) != NULL;
++}
++
 +/*
 + * enuma: allow container-sandboxed apps and cross-UID daemons full lifecycle
 + * access to shared NativeMetal shader cache, cs4k cache, and FairPlay cache.
@@ -42,7 +54,11 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	}
 +	const char *vn = vp->v_name;
 +	size_t vlen = strlen(vn);
++	bool parent_is_msl_modules = (vp->v_parent != NULL && vp->v_parent->v_name != NULL &&
++	    strcmp(vp->v_parent->v_name, "NativeAdrenoMetalV2-msl-modules") == 0);
 +	bool maybe_cache = (enuma_is_hex2(vn, vlen) ||
++	    parent_is_msl_modules ||
++	    enuma_is_clang_pcm_name(vn, vlen) ||
 +	    strcmp(vn, "com.nativeadreno.metal") == 0 ||
 +	    strcmp(vn, "pso-v2") == 0 || strcmp(vn, "pso-v1") == 0 ||
 +	    strcmp(vn, "air-v3") == 0 || strcmp(vn, "nircache") == 0 ||

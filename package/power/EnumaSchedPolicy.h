@@ -393,6 +393,56 @@ static inline bool enuma_cpufreq_qexp_window_boost(uint32_t qexp_win[4],
     return total >= 2u;
 }
 
+/* Bright-screen idle drop blocker bitmask (COM4 prof: PROF_IDLE). */
+#define ENUMA_IDLE_BLK_NOT_UI_READY   (1u << 0)
+#define ENUMA_IDLE_BLK_BOOT_BOOST     (1u << 1)
+#define ENUMA_IDLE_BLK_TOUCH_BOOST    (1u << 2)
+#define ENUMA_IDLE_BLK_MISS_BOOST     (1u << 3)
+#define ENUMA_IDLE_BLK_FRAME_FLOOR    (1u << 4)
+#define ENUMA_IDLE_BLK_WIFI_ACTIVE    (1u << 5)
+#define ENUMA_IDLE_BLK_DISABLED       (1u << 6)
+#define ENUMA_IDLE_BLK_MAX_UTIL       (1u << 7)
+#define ENUMA_IDLE_BLK_U1_UTIL        (1u << 8)
+#define ENUMA_IDLE_BLK_U2_UTIL        (1u << 9)
+#define ENUMA_IDLE_BLK_GPU_INFLIGHT   (1u << 10)
+#define ENUMA_IDLE_BLK_ACTIVITY       (1u << 11)
+#define ENUMA_IDLE_BLK_QEXP_BOOST     (1u << 12) /* diagnostic sub-reason */
+#define ENUMA_IDLE_BLK_LAUNCH_BOOST   (1u << 13) /* diagnostic sub-reason */
+#define ENUMA_IDLE_BLK_GATE_MASK      0x0FFFu
+
+static inline uint32_t enuma_bright_idle_block_mask(bool ui_ready,
+                                                    bool boot_boost,
+                                                    bool touch_boost,
+                                                    bool miss_boost,
+                                                    bool frame_floor,
+                                                    bool wifi_active,
+                                                    bool idle_drop_enabled,
+                                                    uint32_t max_util_pm,
+                                                    uint32_t u1_pm,
+                                                    uint32_t u2_pm,
+                                                    uint32_t gpu_inflight,
+                                                    bool activity_idle_ok,
+                                                    bool qexp_boost,
+                                                    bool launch_boost)
+{
+    uint32_t m = 0u;
+    if (!ui_ready)          m |= ENUMA_IDLE_BLK_NOT_UI_READY;
+    if (boot_boost)         m |= ENUMA_IDLE_BLK_BOOT_BOOST;
+    if (touch_boost)        m |= ENUMA_IDLE_BLK_TOUCH_BOOST;
+    if (miss_boost)         m |= ENUMA_IDLE_BLK_MISS_BOOST;
+    if (frame_floor)        m |= ENUMA_IDLE_BLK_FRAME_FLOOR;
+    if (wifi_active)        m |= ENUMA_IDLE_BLK_WIFI_ACTIVE;
+    if (!idle_drop_enabled) m |= ENUMA_IDLE_BLK_DISABLED;
+    if (max_util_pm >= 250u) m |= ENUMA_IDLE_BLK_MAX_UTIL;
+    if (u1_pm >= 350u)      m |= ENUMA_IDLE_BLK_U1_UTIL;
+    if (u2_pm >= 250u)      m |= ENUMA_IDLE_BLK_U2_UTIL;
+    if (gpu_inflight != 0u) m |= ENUMA_IDLE_BLK_GPU_INFLIGHT;
+    if (!activity_idle_ok)  m |= ENUMA_IDLE_BLK_ACTIVITY;
+    if (qexp_boost)         m |= ENUMA_IDLE_BLK_QEXP_BOOST;
+    if (launch_boost)       m |= ENUMA_IDLE_BLK_LAUNCH_BOOST;
+    return m;
+}
+
 #ifdef __cplusplus
 }
 #endif

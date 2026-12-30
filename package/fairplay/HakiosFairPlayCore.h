@@ -664,6 +664,47 @@ typedef void (*hakios_fp_aes128_cbc_hw_fn)(
     const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
     const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len);
 
+#ifndef HAKIOS_FP_PREEMPT_DISABLE
+#define HAKIOS_FP_PREEMPT_DISABLE() do { } while (0)
+#endif
+#ifndef HAKIOS_FP_PREEMPT_ENABLE
+#define HAKIOS_FP_PREEMPT_ENABLE() do { } while (0)
+#endif
+
+static inline void
+hakios_fp_aes128_cbc_decrypt_hw_chunked(
+    hakios_fp_aes128_cbc_hw_fn raw_fn,
+    const uint8_t rk[HAKIOS_FP_AES128_RK_BYTES],
+    const uint8_t *iv, const uint8_t *in, uint8_t *out, size_t len)
+{
+	if (raw_fn == NULL || rk == NULL || in == NULL || out == NULL ||
+	    len == 0u || (len & 15u) != 0u) {
+		return;
+	}
+	uint8_t cur_iv[16];
+	uint8_t next_iv[16];
+	if (iv != NULL) {
+		memcpy(cur_iv, iv, 16u);
+	} else {
+		memset(cur_iv, 0, sizeof(cur_iv));
+	}
+	for (size_t off = 0u; off < len; ) {
+		size_t step = len - off;
+		if (step > HAKIOS_FP_PAGE_SIZE) {
+			step = HAKIOS_FP_PAGE_SIZE;
+		}
+		/* Capture next CBC chain block before raw_fn overwrites in-place buffer. */
+		memcpy(next_iv, in + off + step - 16u, 16u);
+		HAKIOS_FP_PREEMPT_DISABLE();
+		raw_fn(rk, cur_iv, in + off, out + off, step);
+		HAKIOS_FP_PREEMPT_ENABLE();
+		memcpy(cur_iv, next_iv, 16u);
+		off += step;
+	}
+	hakios_fp_secure_zero(cur_iv, sizeof(cur_iv));
+	hakios_fp_secure_zero(next_iv, sizeof(next_iv));
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 static hakios_fp_aes128_cbc_hw_fn g_hakios_fp_aes_hw_fn __attribute__((unused)) = NULL;
 #else

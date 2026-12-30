@@ -88,6 +88,9 @@ extern "C" volatile uint32_t enuma_wifi_rx_frames __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_wifi_tx_frames __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ddr_boost_votes __attribute__((weak_import));
 extern "C" volatile uint32_t enuma_ddr_boost_active __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_bright_idle_blk_mask __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_bright_idle_drop_now __attribute__((weak_import));
+extern "C" volatile uint32_t enuma_cpufreq_util_diag[4] __attribute__((weak_import));
 extern "C" uint64_t native_ufs_read_ticks __attribute__((weak_import));
 extern "C" uint64_t native_ufs_verify_ticks __attribute__((weak_import));
 extern "C" uint64_t native_ufs_verified_blocks __attribute__((weak_import));
@@ -3966,9 +3969,15 @@ static void handle_command(UsbCdcContext *c, const char *cmd)
                  (&enuma_wifi_tx_frames != nullptr) ? __atomic_load_n(&enuma_wifi_tx_frames, __ATOMIC_RELAXED) : 0u);
         tx_enqueue_str(c, pline);
         snprintf(pline, sizeof(pline),
-                 "PROF_DDR boost_votes=%u active=%u\r\nPROF_UFS async_r=%u async_w=%u async_pk=%u bounce=%u\r\n",
+                 "PROF_DDR boost_votes=%u active=%u\r\nPROF_IDLE drop=%u blk=0x%x u=%u/%u/%u max=%u\r\nPROF_UFS async_r=%u async_w=%u async_pk=%u bounce=%u\r\n",
                  (&enuma_ddr_boost_votes != nullptr) ? __atomic_load_n(&enuma_ddr_boost_votes, __ATOMIC_RELAXED) : 0u,
                  (&enuma_ddr_boost_active != nullptr) ? __atomic_load_n(&enuma_ddr_boost_active, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_bright_idle_drop_now != nullptr) ? __atomic_load_n(&enuma_bright_idle_drop_now, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_bright_idle_blk_mask != nullptr) ? __atomic_load_n(&enuma_bright_idle_blk_mask, __ATOMIC_RELAXED) : 0u,
+                 (&enuma_cpufreq_util_diag != nullptr) ? __atomic_load_n(&enuma_cpufreq_util_diag[0], __ATOMIC_RELAXED) : 0u,
+                 (&enuma_cpufreq_util_diag != nullptr) ? __atomic_load_n(&enuma_cpufreq_util_diag[1], __ATOMIC_RELAXED) : 0u,
+                 (&enuma_cpufreq_util_diag != nullptr) ? __atomic_load_n(&enuma_cpufreq_util_diag[2], __ATOMIC_RELAXED) : 0u,
+                 (&enuma_cpufreq_util_diag != nullptr) ? __atomic_load_n(&enuma_cpufreq_util_diag[3], __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_async_reads != nullptr) ? __atomic_load_n(&native_ufs_async_reads, __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_async_writes != nullptr) ? __atomic_load_n(&native_ufs_async_writes, __ATOMIC_RELAXED) : 0u,
                  (&native_ufs_async_peak != nullptr) ? __atomic_load_n(&native_ufs_async_peak, __ATOMIC_RELAXED) : 0u,

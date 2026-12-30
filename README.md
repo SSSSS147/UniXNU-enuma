@@ -29,7 +29,7 @@ iPadOS 17.7.11 (`21H461`, `arm64`, 4 KiB page) port for **Xiaomi Pad 5 Pro 5G (`
 | Video Decode (Venus) | `device-verified` | H.264/HEVC HW decode (`vt-direct=1`), WC/NC HFI queues + `dc civac` broadcast (zero green frames) |
 | Power / Battery | `device-verified` | Native `AppleSmartBattery` + `PerfPowerServices`, PM8150B PD PHY, thermal/CPUfreq governor, auto-lock/wake |
 | Camera | `device-verified` (Ph 1/2/C5–C7) | PM8008 + CCI real IDs (OV8856 front / OV50C40 rear), front RAW10 live capture, `enuma-camerad` CMIOExtension (`420f` BT.601, zero green tint) |
-| App Store / iCloud | `device-verified` | FairPlay `auto_enroll` + kernel page-decryption pager + `passd` hook |
+| App Store / iCloud | `device-verified` | FairPlay `auto_enroll` + EL1 preemption-guarded HW AES pager (`2.28–2.36 µs/pg`) + `passd` hook |
 | Cellular (SDX55M 5G) | `device-verified` (opt-in) | Opt-in (`enuma-baseband=0`), AMSS `M0` + `QRTR v2` + 9/9 QMI services + GNSS probe verified on device |
 
 ## Repository Structure

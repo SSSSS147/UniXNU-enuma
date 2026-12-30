@@ -89,7 +89,7 @@
     },
     {
       "path": "package/usb/EnumaUsbCdc.cpp",
-      "sha256": "ddbed365c5b8f0b448f4590a35eed3b9dfb1a15fd4c0085eb8454fce8c3f3f83",
+      "sha256": "611924719cd1a3f7ab0943eac3e2741bd4305ee36d9cc0d73f4a6fa4156857d1",
       "bytes": 199618
     },
     {
@@ -187,7 +187,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "5627f17fd01019f6ca96865c34ce0c5dadc459b69ce51c5f557bc668f6e5b8c5",
+          "sha256": "e92ae2d6ae60c02003a067546e25dd4179e65308c2f6b143dbeb2583591359d5",
           "kind": "patched-source"
         },
         {
@@ -697,12 +697,12 @@
         },
         {
           "path": "package/fairplay/hakios_fairplay.c",
-          "sha256": "240f6b87fefd9c1c60b88f39040ab65eee4bbeb5a0e698a043bb20ffe88b739c",
+          "sha256": "3cf384813cc1b815885fe56cdc7603d30df22aedd7ec416d4d0009601f566464",
           "kind": "source"
         },
         {
           "path": "package/fairplay/HakiosFairPlayCore.h",
-          "sha256": "bfead65c6badf64477199f98c604cff161c0bfe0a51abd0f04044367447415d8",
+          "sha256": "bccb0eb0b0a88fce364f32b5bb9543240c5052aaaa3edf01e914ab7e06624704",
           "kind": "source"
         },
         {
@@ -2050,7 +2050,7 @@
         {
           "path": "profiles/enuma/ubc-object.py",
           "kind": "source",
-          "sha256": "772b8872eff3f5a5c67e644346eb06687be1d0f10a872bd216ff62605526320c"
+          "sha256": "e0e09e8938416523be6db1f28b91f33a6c1e198968649be1332b5279e07d8141"
         },
         {
           "path": "profiles/enuma/kdebug-object.py",
@@ -2939,7 +2939,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "5627f17fd01019f6ca96865c34ce0c5dadc459b69ce51c5f557bc668f6e5b8c5",
+          "sha256": "e92ae2d6ae60c02003a067546e25dd4179e65308c2f6b143dbeb2583591359d5",
           "kind": "patched-source"
         },
         {
@@ -3318,7 +3318,7 @@
         },
         {
           "path": "patches/xnu",
-          "sha256": "5627f17fd01019f6ca96865c34ce0c5dadc459b69ce51c5f557bc668f6e5b8c5",
+          "sha256": "e92ae2d6ae60c02003a067546e25dd4179e65308c2f6b143dbeb2583591359d5",
           "kind": "patched-source"
         },
         {
@@ -4896,7 +4896,7 @@
         {
           "path": "package/power/EnumaCpuFreq.cpp",
           "kind": "source",
-          "sha256": "1a49786c34db5a6028269a52bb10273b5d75bce10472edbf93a1fdd392fc5314"
+          "sha256": "f3ca5f477b58820fb433a75737b46dad7eb2a8ff2376386defdaad8c9d202f80"
         },
         {
           "path": "package/usb/Sm8250Dwc3.h",
@@ -5236,7 +5236,7 @@
         {
           "path": "package/power/EnumaSchedPolicy.h",
           "kind": "source",
-          "sha256": "4c3bf4b2c13e54c6d0e425fd8cdb3725badb786c9092a9681a74512f690d679a"
+          "sha256": "813ecb4455b1d3bb0217fa6701038bfe79ba50c7eaee8f6f9c754d3992c0ba88"
         },
         {
           "path": "package/power/EnumaThermal.h",
@@ -5685,7 +5685,7 @@
         {
           "path": "package/power/EnumaSchedPolicy.h",
           "kind": "source",
-          "sha256": "4c3bf4b2c13e54c6d0e425fd8cdb3725badb786c9092a9681a74512f690d679a"
+          "sha256": "813ecb4455b1d3bb0217fa6701038bfe79ba50c7eaee8f6f9c754d3992c0ba88"
         },
         {
           "tree": "xnu",
