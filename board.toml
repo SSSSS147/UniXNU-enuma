@@ -163,7 +163,7 @@ ENUMA_VENDOR_RAW = "EnumaInputs/Vendor.raw.fdf.inc"
 # 保护与持久化需运行时证据；迁移到 format 2 的日志方案（porting/log-capture）前不启用。
 
 [package]
-unixnu = "../../UniXNU"
+unixnu = "../UniXNU"
 # boot_a/boot_b 实测 201,326,592 B（192 MiB）。官方 verify 用该字段拒绝更大的 boot.img
 # （UniXNU/scripts/unixnu/pipeline.py:61-64）；单独的 bootimg 命令不校验槽容量。
 boot_partition_bytes = 201326592
